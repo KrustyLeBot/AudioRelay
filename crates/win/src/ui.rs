@@ -203,6 +203,7 @@ fn status_text(app: &App) -> String {
             t += &format!("  Latence locale  : {}  (Windows → casque, capture comprise)\r\n", ms(a.local_latency_us));
         }
         t += &format!("  Coupures        : {}\r\n", a.local_underruns);
+        t += &format!("  Niveaux joués   : gauche {}   droite {}   chat {}\r\n", pct(a.local_peak.0), pct(a.local_peak.1), pct(a.local_peak.2));
         if a.local_wake_us.1 > 0 {
             t += &format!("  Réveil boucle   : {} en moyenne, {} au pire  (doit rester près de 1 ms)\r\n", ms(a.local_wake_us.0), ms(a.local_wake_us.1));
         }
@@ -278,6 +279,7 @@ fn status_text(app: &App) -> String {
     if a.capture_wake_us.1 > 0 {
         t += &format!("  Réveil capture : {} en moyenne, {} au pire  (doit rester près de 1 ms)\r\n", ms(a.capture_wake_us.0), ms(a.capture_wake_us.1));
     }
+    t += &format!("  Niveaux captés : gauche {}   droite {}   chat {}\r\n", pct(a.capture_peak.0), pct(a.capture_peak.1), pct(a.capture_peak.2));
     if !a.cables.is_empty() {
         t += &format!("  Câbles : {}\r\n", a.cables);
     }
@@ -297,6 +299,11 @@ fn status_text(app: &App) -> String {
     }
     t += &format!("  Paquets envoyés : {}\r\n", a.packets_sent);
     t
+}
+
+/// Peak level as a percentage of full scale.
+fn pct(v: u16) -> String {
+    format!("{:.0} %", v as f64 * 100.0 / 32767.0)
 }
 
 fn tooltip(app: &App) -> String {

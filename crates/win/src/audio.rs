@@ -50,6 +50,11 @@ pub struct AudioStatus {
     /// Polling loops' wake-up interval (mean, max) in µs.
     pub local_wake_us: (u32, u32),
     pub capture_wake_us: (u32, u32),
+    /// Peak level of what was captured during the last second
+    /// (Game left, Game right, Chat), 0..32767.
+    pub capture_peak: (u16, u16, u16),
+    /// Same for what the local mode wrote to the headset.
+    pub local_peak: (u16, u16, u16),
     /// Which capture path is used for Game/Chat, for the stats.
     pub capture_path: String,
     /// Which virtual cables are used ("Virtual Audio Cable, 3 lignes").
@@ -778,6 +783,8 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
         let mut cb_game = Ring::new(2);
         let mut cb_chat = Ring::new(1);
         let mut ticker = Ticker::new();
+        let mut peak = [0u16; 3];
+        let mut peak_at = now_us();
         let mut wake = WakeStats::default();
         let mut wake_report = now_us();
         let mut events: Vec<HANDLE> = vec![g.event.0];
@@ -970,6 +977,9 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
                     pkt[3 * f] = game_ring.data[2 * f];
                     pkt[3 * f + 1] = game_ring.data[2 * f + 1];
                     pkt[3 * f + 2] = if f < chat_avail { chat_ring.data[f] } else { 0 };
+                    for c in 0..3 {
+                        peak[c] = peak[c].max(pkt[3 * f + c].unsigned_abs());
+                    }
                 }
                 let now = now_us();
                 let g = vol_g.next(now);
@@ -1006,6 +1016,14 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
                 if let Ok(mut st) = sh.status.try_lock() {
                     st.packets_sent = sent;
                 }
+            }
+            let now = now_us();
+            if now.saturating_sub(peak_at) >= 1_000_000 {
+                peak_at = now;
+                if let Ok(mut st) = sh.status.try_lock() {
+                    st.capture_peak = (peak[0], peak[1], peak[2]);
+                }
+                peak = [0; 3];
             }
         };
         unsafe {

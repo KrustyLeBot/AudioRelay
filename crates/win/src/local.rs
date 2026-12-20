@@ -360,6 +360,7 @@ pub fn local_thread(sh: Arc<Shared>, mut audio: spsc::Consumer, mut mic: spsc::P
         // Gaps the jitter buffer cannot see: an output that ran empty, Chat
         // audio thrown away.
         let mut glitches = 0u32;
+        let mut peak = [0u16; 3];
         let mut started = false;
         // The device checks enumerate the Windows endpoints, which takes
         // tens of milliseconds: they run in a helper thread, never in the
@@ -453,6 +454,9 @@ pub fn local_thread(sh: Arc<Shared>, mut audio: spsc::Consumer, mut mic: spsc::P
                         Ok(p) => {
                             for f in 0..n {
                                 let s = &scratch[3 * f..3 * f + 3];
+                                for c in 0..3 {
+                                    peak[c] = peak[c].max(s[c].unsigned_abs());
+                                }
                                 put(p, &game.fmt, f, |c| {
                                     let v = s[c.min(1)];
                                     if mixed { v.saturating_add(s[2]) } else { v }
@@ -550,6 +554,8 @@ pub fn local_thread(sh: Arc<Shared>, mut audio: spsc::Consumer, mut mic: spsc::P
                 if let Ok(mut st) = sh.status.try_lock() {
                     st.local_latency_us = (lat_sum / lat_n) as u32 + sh.link.capture_us.load(Ordering::Relaxed);
                     st.local_underruns = jb.counters.underruns + glitches;
+                    st.local_peak = (peak[0], peak[1], peak[2]);
+                    peak = [0; 3];
                 }
                 lat_sum = 0;
                 lat_n = 0;
