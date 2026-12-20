@@ -71,6 +71,28 @@ pub struct Endpoint {
 pub fn classify(e: &Endpoint) -> Option<Role> {
     let n = format!("{} | {}", e.desc, e.name).to_lowercase();
     let has = |s: &str| n.contains(&s.to_lowercase());
+    // The driver's interface name, in the last parentheses of the friendly
+    // name ("Game (VB-Audio Virtual Cable A)"), survives a rename in the
+    // Windows sound settings: check it first.
+    let iface = e.name.rfind('(').map(|i| e.name[i + 1..].trim_end_matches(')').trim().to_lowercase()).unwrap_or_default();
+    // The "In 16ch" variants share the interface name: leave them out.
+    let multi = has("16ch") || has("in 16");
+    if iface.starts_with("vb-audio") && !multi {
+        let role = if iface.contains("hi-fi") {
+            Some(if e.render { Role::GameAlt } else { Role::InternalAlt })
+        } else if iface.ends_with(" cable a") {
+            Some(if e.render { Role::Game } else { Role::InternalA })
+        } else if iface.ends_with(" cable b") {
+            Some(if e.render { Role::Chat } else { Role::InternalB })
+        } else if iface == "vb-audio virtual cable" {
+            Some(if e.render { Role::MicSink } else { Role::MicSource })
+        } else {
+            None
+        };
+        if role.is_some() {
+            return role;
+        }
+    }
     if e.render {
         if has("Hi-Fi Cable") {
             Some(Role::GameAlt)
@@ -78,7 +100,7 @@ pub fn classify(e: &Endpoint) -> Option<Role> {
             Some(Role::Game)
         } else if has("AudioRelay Chat") || has("CABLE-B Input") {
             Some(Role::Chat)
-        } else if has("AudioRelay interne (micro)") || (has("CABLE Input") || has("CABLE In 16")) && has("VB-Audio Virtual Cable") {
+        } else if has("AudioRelay interne (micro)") || has("CABLE Input") && has("VB-Audio Virtual Cable") {
             Some(Role::MicSink)
         } else {
             None
@@ -233,5 +255,14 @@ mod tests {
         assert_eq!(classify(&ep("Hi-Fi Cable Input (VB-Audio Hi-Fi Cable)", "Hi-Fi Cable Input", true)), Some(Role::GameAlt));
         assert_eq!(classify(&ep("Hi-Fi Cable Output (VB-Audio Hi-Fi Cable)", "Hi-Fi Cable Output", false)), Some(Role::InternalAlt));
         assert_eq!(classify(&ep("AudioRelay Game (VB-Audio Hi-Fi Cable)", "AudioRelay Game", true)), Some(Role::GameAlt));
+        // Renamed by hand in the Windows sound settings.
+        assert_eq!(classify(&ep("Game (VB-Audio Virtual Cable A)", "Game", true)), Some(Role::Game));
+        assert_eq!(classify(&ep("Discord (VB-Audio Virtual Cable B)", "Discord", true)), Some(Role::Chat));
+        assert_eq!(classify(&ep("Truc (VB-Audio Virtual Cable B)", "Truc", false)), Some(Role::InternalB));
+        assert_eq!(classify(&ep("Micro casque (VB-Audio Virtual Cable)", "Micro casque", false)), Some(Role::MicSource));
+        assert_eq!(classify(&ep("Haut-parleurs (VB-Audio Virtual Cable)", "Haut-parleurs", true)), Some(Role::MicSink));
+        assert_eq!(classify(&ep("CABLE In 16ch (VB-Audio Virtual Cable)", "CABLE In 16ch", true)), None);
+        assert_eq!(classify(&ep("CABLE-A In 16ch (VB-Audio Virtual Cable A)", "CABLE-A In 16ch", true)), None);
+        assert_eq!(classify(&ep("CABLE-B In 16ch (VB-Audio Virtual Cable B)", "CABLE-B In 16ch", true)), None);
     }
 }

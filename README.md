@@ -476,6 +476,17 @@ Advanced → **2 channels, 16 bit, 48000 Hz**.
   - Optional: turn off Discord's *Automatic gain control* and noise suppression
     if you prefer the raw headset microphone.
 
+No need to rename anything yourself: AudioRelay renames the cables at its
+first start (one administrator prompt). If you rename them by hand anyway, it
+still finds them by their driver name (*VB-Audio Virtual Cable A/B*). Ignore
+the *In 16ch* devices the cable drivers also add.
+
+| Windows setting | Device (original name) |
+|---|---|
+| Default output | AudioRelay Game (CABLE-A Input) |
+| Default communication output (classic Sound panel) | AudioRelay Chat (CABLE-B Input) |
+| Default input and default communication input | AudioRelay Mic (CABLE Output) |
+
 These devices always exist, Pi on or off, so these settings never change
 again, even after a reboot. The menu item *Aide : réglages Windows et Discord*
 shows this list again.
