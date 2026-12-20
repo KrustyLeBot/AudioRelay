@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Headset on a teal disc (same colours as the Windows tray icon). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp" android:height="48dp"
+    android:viewportWidth="48" android:viewportHeight="48">
+    <path android:fillColor="#1E9E8A" android:pathData="M24,2a22,22 0,1 1,0 44a22,22 0,1 1,0 -44z" />
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M24,10c-7.7,0 -14,6.3 -14,14v9c0,2.2 1.8,4 4,4h3V26h-4v-2c0,-6.1 4.9,-11 11,-11s11,4.9 11,11v2h-4v11h3c2.2,0 4,-1.8 4,-4v-9C38,16.3 31.7,10 24,10z" />
+</vector>

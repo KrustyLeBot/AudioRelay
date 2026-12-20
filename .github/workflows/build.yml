@@ -21,11 +21,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Unit tests
-        run: cargo test -p audiorelay-core -p audiorelay-pi
-      - name: End-to-end latency test (server + fake PC on localhost)
+        run: cargo test -p audiorelay-core -p audiorelay-pi -p audiorelay-android
+      - name: End-to-end latency test, Pi service (server + fake PC on localhost)
         run: |
-          cargo build --release -p audiorelay-pi
+          cargo build --release -p audiorelay-pi -p audiorelay-android
           scripts/e2e-latency.sh target/release/audiorelay 8 20000
+      - name: End-to-end latency test, Android engine (simulated audio callback)
+        run: scripts/e2e-latency.sh target/release/audiorelay 8 20000 target/release/audiorelay-android-sim
 
   test-armv6:
     runs-on: ubuntu-latest
@@ -76,6 +78,27 @@ jobs:
           name: ${{ matrix.asset }}
           path: ${{ matrix.asset }}
 
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build APK
+        run: scripts/build-apk.sh AudioRelay.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AudioRelay.apk
+          path: AudioRelay.apk
+
   build-windows:
     runs-on: windows-latest
     steps:
@@ -96,7 +119,7 @@ jobs:
 
   release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [test-linux, test-armv6, build-linux, build-windows]
+    needs: [test-linux, test-armv6, build-linux, build-android, build-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -114,5 +137,5 @@ jobs:
             --repo "${{ github.repository }}" \
             --target "${{ github.sha }}" \
             --title "AudioRelay build ${{ github.run_number }}" \
-            --notes "Automatic build of ${{ github.sha }}. Raspberry Pi 1/Zero: audiorelay-armv6, Pi 2/3 (32-bit): audiorelay-armv7, Pi 3/4/5 (64-bit): audiorelay-aarch64. Windows: AudioRelay.exe." \
+            --notes "Automatic build of ${{ github.sha }}. Raspberry Pi 1/Zero: audiorelay-armv6, Pi 2/3 (32-bit): audiorelay-armv7, Pi 3/4/5 (64-bit): audiorelay-aarch64. Windows: AudioRelay.exe. Android receiver (replaces the Pi): AudioRelay.apk." \
             --latest

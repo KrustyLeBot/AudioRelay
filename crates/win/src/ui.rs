@@ -194,7 +194,7 @@ fn status_text(app: &App) -> String {
     t += &format!("AudioRelay {}   (rafraîchi toutes les 0,5 s)\r\n\r\n", audiorelay_core::version_string());
     t += &format!("Connexion         : {}\r\n", state.label());
     if let Some(d) = &u.discovered {
-        t += &format!("Pi trouvé         : {d}\r\n");
+        t += &format!("Récepteur trouvé  : {d}\r\n");
     }
     if app.link.paused.load(Ordering::Relaxed) {
         t += "                    EN PAUSE (rien n'est envoyé)\r\n";
@@ -204,7 +204,7 @@ fn status_text(app: &App) -> String {
     match fresh {
         Some(s) if s.samples > 0 => {
             let cap = s.capture_us;
-            t += "LATENCE PC → Pi prêt à jouer (fenêtre de 0,5 s)\r\n";
+            t += "LATENCE PC → récepteur prêt à jouer (fenêtre de 0,5 s)\r\n";
             t += &format!(
                 "  Totale          : moyenne {}   min {}   max {}   99e centile {}\r\n",
                 ms(s.latency_avg_us + cap),
@@ -216,24 +216,24 @@ fn status_text(app: &App) -> String {
             t += &format!("  Mise en paquet  : {}\r\n", ms(s.packetize_us));
             t += &format!("  Réseau (aller)  : {}\r\n", ms(s.network_us));
             t += &format!("  Tampon de gigue : {}  (marge actuelle {})\r\n", ms(s.jitter_buffer_us), ms(s.target_margin_us));
-            t += &format!("  Buffer ALSA     : {}\r\n", ms(s.alsa_buffer_us));
+            t += &format!("  Sortie audio    : {}  (ALSA sur le Pi, AAudio/USB sur Android)\r\n", ms(s.alsa_buffer_us));
             t += "\r\n";
             t += &format!("Gigue réseau      : {}\r\n", ms(s.jitter_us));
         }
         Some(_) => t += "Latence           : en attente d'audio et de synchronisation d'horloge…\r\n\r\n",
-        None => t += "Latence           : pas de statistiques du Pi\r\n\r\n",
+        None => t += "Latence           : pas de statistiques du récepteur\r\n\r\n",
     }
     if let Some(s) = fresh {
         t += &format!("Paquets           : reçus {}   perdus {}   en retard {}\r\n", s.packets_received, s.packets_lost, s.packets_late);
-        t += &format!("Coupures ALSA     : {}   (débordements micro : {})\r\n", s.alsa_underruns, s.mic_overruns);
-        t += &format!("CPU du Pi         : {:.1} %\r\n", s.cpu_permille as f64 / 10.0);
-        t += &format!("Réseau du Pi      : {}\r\n", link_label(s));
+        t += &format!("Coupures sortie   : {}   (débordements micro : {})\r\n", s.alsa_underruns, s.mic_overruns);
+        t += &format!("CPU du récepteur  : {:.1} %\r\n", s.cpu_permille as f64 / 10.0);
+        t += &format!("Réseau récepteur  : {}\r\n", link_label(s));
         t += &format!(
             "Casque            : {}\r\n",
-            if s.headset.is_empty() { "aucun casque branché sur le Pi".to_string() } else { format!("{} ({})", s.headset, s.route) }
+            if s.headset.is_empty() { "aucun casque branché sur le récepteur".to_string() } else { format!("{} ({})", s.headset, s.route) }
         );
         t += &format!("PC connectés      : {}\r\n", s.clients);
-        t += &format!("Version du Pi     : build {}\r\n", s.server_build);
+        t += &format!("Version récepteur : build {}\r\n", s.server_build);
     }
     t += "\r\nPÉRIPHÉRIQUES WINDOWS\r\n";
     t += &format!("  Game  : {}\r\n", if a.game.is_empty() { "—" } else { &a.game });
@@ -363,7 +363,7 @@ fn show_menu(hwnd: HWND) {
         add(MF_STRING | if paused { MF_CHECKED } else { MF_UNCHECKED }, ID_PAUSE, "Pause");
         let auto = settings::autostart_enabled();
         add(MF_STRING | if auto { MF_CHECKED } else { MF_UNCHECKED }, ID_AUTOSTART, "Démarrage automatique");
-        add(MF_STRING, ID_PASSWORD, "Mot de passe du Pi…");
+        add(MF_STRING, ID_PASSWORD, "Mot de passe du récepteur…");
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
         add(MF_STRING, ID_SETUP_HELP, "Aide : réglages Windows et Discord");
         add(MF_STRING, ID_RENAME, "Renommer les périphériques (administrateur)");
@@ -383,7 +383,7 @@ fn show_menu(hwnd: HWND) {
 const HELP_TEXT: &str = "Réglages à faire une seule fois :\n\n\
 1. Windows > Paramètres > Système > Son :\n   - Sortie : « AudioRelay Game » (nom d'origine : CABLE-A Input ou Hi-Fi Cable Input)\n   - Entrée : « AudioRelay Mic » (nom d'origine : CABLE Output)\n\n\
 2. Discord > Paramètres > Voix et vidéo :\n   - Périphérique de sortie : « AudioRelay Chat » (CABLE-B Input).\n     Sans VB-CABLE A+B : « AudioRelay Game ».\n   - Périphérique d'entrée : « AudioRelay Mic » (CABLE Output)\n\n\
-Ces périphériques existent toujours, même quand le Pi est éteint : ces réglages ne bougent plus.";
+Ces périphériques existent toujours, même quand le récepteur (Pi ou téléphone) est éteint : ces réglages ne bougent plus.";
 
 fn on_command(hwnd: HWND, id: usize) {
     match id {
@@ -590,9 +590,9 @@ fn prompt_password(wrong: bool) {
             return;
         };
         let label = if wrong {
-            "Le Pi a refusé le mot de passe. Tapez celui choisi pendant\n« sudo audiorelay install » sur le Raspberry Pi :"
+            "Le récepteur a refusé le mot de passe. Tapez celui choisi pendant\n« sudo audiorelay install » sur le Pi (ou dans l'app Android) :"
         } else {
-            "Tapez le mot de passe choisi pendant « sudo audiorelay install »\nsur le Raspberry Pi :"
+            "Tapez le mot de passe choisi pendant « sudo audiorelay install »\nsur le Pi (ou dans l'app Android) :"
         };
         let lw = wide(label);
         let mk = |ex: WINDOW_EX_STYLE, class: PCWSTR, text: PCWSTR, st: WINDOW_STYLE, x: i32, y: i32, cw: i32, ch: i32, id: i32| {

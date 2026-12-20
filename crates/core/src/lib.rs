@@ -8,6 +8,7 @@ pub mod discovery;
 pub mod jitter;
 pub mod mix;
 pub mod proto;
+pub mod server;
 pub mod spsc;
 pub mod stats;
 

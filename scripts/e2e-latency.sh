@@ -3,14 +3,23 @@
 # (--null-audio) and the fakepc client on the same machine, streams for a
 # few seconds and checks the latency the server measured.
 #
-# Usage: scripts/e2e-latency.sh [path/to/audiorelay] [seconds] [max_avg_us]
+# Usage: scripts/e2e-latency.sh [path/to/audiorelay] [seconds] [max_avg_us] [android-sim]
+# With a 4th argument, the server is the Android engine simulator
+# (audiorelay-android-sim) instead of the Pi service; fakepc stays the client.
 set -euo pipefail
 BIN=${1:-target/release/audiorelay}
 SECS=${2:-8}
 MAX_AVG=${3:-20000}
+SIM=${4:-}
 PORT=47950
 
-AUDIORELAY_PASSWORD=ci-secret "$BIN" run --null-audio --no-realtime --port "$PORT" > server.log 2>&1 &
+if [ -n "$SIM" ]; then
+  LABEL="Android engine"
+  AUDIORELAY_PASSWORD=ci-secret "$SIM" --port "$PORT" > server.log 2>&1 &
+else
+  LABEL="Pi service"
+  AUDIORELAY_PASSWORD=ci-secret "$BIN" run --null-audio --no-realtime --port "$PORT" > server.log 2>&1 &
+fi
 SERVER=$!
 trap 'kill $SERVER 2>/dev/null || true' EXIT
 sleep 1
@@ -27,7 +36,7 @@ RESULT=$(echo "$OUT" | grep '^RESULT')
 echo "$RESULT" | grep -q "ok=true" || { echo "FAIL: no latency measured"; exit 1; }
 AVG=$(echo "$RESULT" | sed -E 's/.*avg_us=([0-9]+).*/\1/')
 LOST=$(echo "$RESULT" | sed -E 's/.* lost=([0-9]+).*/\1/')
-echo "Average PC→Pi latency (software only, localhost): ${AVG} µs, lost packets: ${LOST}"
+echo "Average PC→receiver latency ($LABEL, software only, localhost): ${AVG} µs, lost packets: ${LOST}"
 [ "$AVG" -lt "$MAX_AVG" ] || { echo "FAIL: average latency ${AVG} µs >= ${MAX_AVG} µs"; exit 1; }
-echo "### End-to-end latency (localhost, no sound card)" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+echo "### End-to-end latency, $LABEL (localhost, no sound card)" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 echo "\`$RESULT\`" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"

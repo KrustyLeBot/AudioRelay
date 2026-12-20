@@ -21,6 +21,9 @@ Discord and never touch again, even when the Pi is off.
 - `audiorelay` (Raspberry Pi, Linux): systemd service. Receives the audio,
   plays it on the dongle through ALSA directly, captures the dongle's
   microphone and sends it back to every connected PC.
+- `AudioRelay.apk` (Android, optional): the same receiver as an app, for a
+  phone with the dongle plugged in through a USB OTG adapter. Use it instead
+  of the Pi (see [Android phone](#android-phone-audiorelayapk)).
 
 The step-by-step setup is at the bottom: **[Tutorial](#tutorial-from-a-blank-raspberry-pi-to-sound-in-the-headset)**.
 
@@ -192,6 +195,59 @@ Arctis 7). Override per USB id in `/etc/audiorelay/profiles.conf`, for example
 `1038:12ad = game:0 chat:1 mic:0`. `audiorelay devices` shows what was found
 (`aplay -l` and `arecord -l` show the raw ALSA view).
 
+## Android phone: `AudioRelay.apk`
+
+The phone plays the receiver's role: plug the headset dongle into the phone
+with a USB OTG adapter, start the app, and the PCs connect to it exactly as
+to a Pi (same protocol, same password prompt, same statistics window).
+
+- Android 8.1 or newer (AAudio). Built for 64-bit (`arm64-v8a`) and 32-bit
+  (`armeabi-v7a`) ARM phones.
+- A foreground service keeps it running with the screen off (notification
+  "AudioRelay : 9 ms · 1 PC", with a *Arrêter* button). It holds a wake lock
+  and a low-latency Wi-Fi lock, announces itself with mDNS and the broadcast
+  beacon, and follows the dongle being plugged / unplugged.
+- Audio goes through AAudio in low-latency, exclusive (MMAP) mode when the
+  phone allows it, 48 kHz 16-bit, buffer of two bursts that grows by one burst
+  after each underrun. The microphone is read in the same callback (the usual
+  full-duplex pattern) and sent back to every PC.
+- **Chat is mixed into Game** on Android: an app can only rely on one USB
+  output, so the Arctis ChatMix dial has no effect here. If the dongle shows
+  two USB outputs, *Changer de sortie USB* switches between them.
+- Without a USB headset the app plays on the phone's default output (handy to
+  test the network part) and sends no microphone.
+
+### Can the Android audio delay be measured?
+
+Yes, mostly. AAudio reports timestamps (`AAudioStream_getTimestamp`): for a
+given frame, the time at which it reaches the hardware, i.e. after Android's
+mixer, the audio HAL and the USB driver buffers. The app uses them to date
+every period it plays, so the latency shown on the PC and in the app includes
+an **Android/USB** item measured by Android itself, not guessed. Typical
+values: 2–5 ms with exclusive MMAP streams, 10–40 ms on phones that only offer
+the legacy path. The app's screen says which one it got ("exclusif (MMAP)" or
+"partagé", burst and buffer sizes) and whether the timestamps are real; on a
+phone that gives none, the item falls back to the AAudio buffer size and is
+marked *estimation*. What nobody can measure is the dongle → headset radio
+hop, which is the same with a Pi or a PC.
+
+### Signing
+
+The APK is signed with `android/audiorelay-test.keystore` (password
+`audiorelay`), a test key committed on purpose: every CI build uses the same
+key, so a new APK installs over the previous one and keeps the settings. Since
+the key is public, anyone could sign an "update" with it: fine for a personal
+test app, not for a store app.
+
+The APK is built without Gradle by `scripts/build-apk.sh` (Android SDK
+build-tools + NDK, as preinstalled on GitHub's runners). The native part is
+`crates/android` (engine shared with the Pi: same network thread, jitter
+buffer and statistics); the Java part in `android/src` is only the screen and
+the service. On a PC, `audiorelay-android-sim` runs that engine with a timer
+in place of the AAudio callback, and the CI measures it with the same
+end-to-end test as the Pi (≈ 10 ms, assuming two 2 ms bursts queued in
+Android).
+
 ## Building
 
 ```
@@ -216,8 +272,9 @@ say which side to update.
 |---|---|
 | `AudioRelay.exe` | Windows 10/11 x64 |
 | `audiorelay-armv6` | Raspberry Pi 1, Zero (32-bit OS) |
-| `audiorelay-armv7` | Raspberry Pi 2, 3 (32-bit OS) |
-| `audiorelay-aarch64` | Raspberry Pi 3, 4, 5, Zero 2 (64-bit OS) |
+| `audiorelay-armv7` | Raspberry Pi 2, 3, Zero 2 W (32-bit OS) |
+| `audiorelay-aarch64` | Raspberry Pi 3, 4, 5, Zero 2 W (64-bit OS) |
+| `AudioRelay.apk` | Android 8.1+ phone (receiver instead of the Pi) |
 | `audiorelay-x86_64` | Any 64-bit Linux PC (testing) |
 
 ### Repository layout
@@ -226,7 +283,9 @@ say which side to update.
 crates/core   protocol, auth, jitter buffer, clock sync, discovery, PC connection loop (shared)
 crates/pi     Raspberry Pi server: raw ALSA, headset detection, service, install/update/status
 crates/win    Windows app: WASAPI capture/playback, VB-Audio devices, tray UI
-scripts/      end-to-end latency test
+crates/android native part of the Android receiver: AAudio, JNI, engine simulator
+android/      Android app (Java UI and service, manifest, test signing key)
+scripts/      end-to-end latency test, APK build
 ```
 
 ---
@@ -432,6 +491,35 @@ shows this list again.
 For the second PC, repeat part 4 (same password). Both can stay on: the Pi
 mixes them.
 
+## Part 5 (optional) — Android phone instead of the Pi
+
+You need an OTG adapter for the dongle (USB-C male → USB-A female; one with a
+charging port lets the phone charge while it plays).
+
+1. On the phone, open
+   <https://github.com/KrustyLeBot/AudioRelay/releases/latest/download/AudioRelay.apk>.
+   Android asks to allow installing apps from the browser: allow it, then
+   *Installer*. If Play Protect warns about an unknown app, choose *Plus de
+   détails* → *Installer quand même* (it is signed with a test key, see
+   [Signing](#signing)).
+2. Open **AudioRelay**. Allow the **microphone** (for the headset mic) and
+   **notifications**. Choose a password (the same as the Pi's is simplest).
+3. Plug the dongle into the phone with the OTG adapter. The screen lists it
+   under *USB*.
+4. Tap **Démarrer**. Tap *Ne pas limiter en arrière-plan* once and accept, so
+   Android does not stop the service.
+5. On the PC nothing changes: AudioRelay finds the phone by itself. If the Pi
+   is also on, the PC may pick it first: stop it while testing
+   (`sudo systemctl stop audiorelay`, and `start` to come back). If the
+   password differs, menu → *Mot de passe du récepteur…*.
+6. The latency is shown on the phone and on the PC (statistics window), with
+   the **Android/USB** part separated.
+
+Tips: put the phone on 5 GHz Wi-Fi if the router has it (the dongle uses
+2.4 GHz), and tick *Garder l'écran allumé* for the lowest latency: Android
+only applies its low-latency Wi-Fi mode while the screen is on. New versions:
+*Télécharger la dernière version* in the app, then install over the old one.
+
 ## Getting the lowest latency
 
 - Look at the breakdown in the statistics window:
@@ -441,8 +529,9 @@ mixes them.
   - **Réseau** and **Tampon de gigue** grow with Wi-Fi jitter. Ethernet on the
     Pi is the biggest win; otherwise keep the Pi's Wi-Fi key away from the
     headset dongle (both use 2.4 GHz) and close to the router.
-  - **Buffer ALSA**: set `alsa_periods = 2` in `/etc/audiorelay/audiorelay.conf`
-    to save 1 ms if `audiorelay status` shows no underruns ("Coupures ALSA").
+  - **Sortie audio** (ALSA buffer on the Pi): set `alsa_periods = 2` in
+    `/etc/audiorelay/audiorelay.conf` to save 1 ms if `audiorelay status`
+    shows no underruns ("Coupures ALSA").
 - `packet_us = 1000` saves about 1.5 ms but quadruples the packet rate; try it
   on Ethernet, and watch the Pi CPU in the statistics.
 - After any change: `sudo systemctl restart audiorelay`.
@@ -451,11 +540,11 @@ mixes them.
 
 | Symptom | What to do |
 |---|---|
-| Icon stays orange "Recherche du Raspberry Pi…" | Is the Pi on (`ssh user@audiorelay.local`, `audiorelay status`)? Some routers block discovery between Wi-Fi and Ethernet: add `server = <Pi IP address>` to `%APPDATA%\AudioRelay\config.ini` and restart AudioRelay |
-| "Mot de passe refusé" | Menu → *Mot de passe du Pi…*; on the Pi `sudo audiorelay password` sets a new one |
-| "Mettez à jour AudioRelay sur le Pi / sur ce PC" | Pi: `sudo audiorelay update`. PC: menu → *Rechercher une mise à jour* (or download the exe again) |
+| Icon stays orange "Recherche du récepteur (Pi ou Android)…" | Is the Pi on (`ssh user@audiorelay.local`, `audiorelay status`)? Some routers block discovery between Wi-Fi and Ethernet: add `server = <Pi IP address>` to `%APPDATA%\AudioRelay\config.ini` and restart AudioRelay |
+| "Mot de passe refusé" | Menu → *Mot de passe du récepteur…*; on the Pi `sudo audiorelay password` sets a new one |
+| "Mettez à jour AudioRelay sur le récepteur / sur ce PC" | Pi: `sudo audiorelay update`. PC: menu → *Rechercher une mise à jour* (or download the exe again) |
 | No sound, icon green | Windows output must be *AudioRelay Game*; `audiorelay status` must show the headset |
-| Crackles | Check "Coupures ALSA" and lost packets in the statistics; move the Wi-Fi key, try Ethernet, or set `alsa_periods = 3` / `jitter_min_us = 2000` |
+| Crackles | Check "Coupures sortie" and lost packets in the statistics; move the Wi-Fi key, try Ethernet, or set `alsa_periods = 3` / `jitter_min_us = 2000` |
 | Headset not detected | `audiorelay devices`; unplug/replug the dongle (hotplug is supported); see the profiles section |
 | Logs | Pi: `journalctl -u audiorelay -f`. PC: menu → *Ouvrir le journal* |
 

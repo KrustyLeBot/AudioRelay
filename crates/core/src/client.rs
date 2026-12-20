@@ -33,20 +33,20 @@ impl State {
     /// Short French description for the UI.
     pub fn label(&self) -> String {
         match self {
-            State::Searching => "Recherche du Raspberry Pi…".into(),
+            State::Searching => "Recherche du récepteur (Pi ou Android)…".into(),
             State::Connecting(a) => format!("Connexion à {a}…"),
             State::Connected { addr, server_name, .. } => format!("Connecté à {server_name} ({})", addr.ip()),
             State::NoPasswordSet => "Mot de passe à saisir".into(),
-            State::WrongPassword => "Mot de passe refusé par le Pi".into(),
-            State::PiRefusedNoPassword => "Le Pi n'a pas de mot de passe : lancez « sudo audiorelay install » sur le Pi".into(),
+            State::WrongPassword => "Mot de passe refusé par le récepteur".into(),
+            State::PiRefusedNoPassword => "Le récepteur n'a pas de mot de passe : lancez « sudo audiorelay install » sur le Pi (ou choisissez-en un dans l'app Android)".into(),
             State::VersionMismatch(ours, theirs) => {
                 if theirs < ours {
-                    "Mettez à jour AudioRelay sur le Pi (sudo audiorelay update)".into()
+                    "Mettez à jour AudioRelay sur le récepteur (Pi : sudo audiorelay update, Android : nouvel APK)".into()
                 } else {
                     "Mettez à jour AudioRelay sur ce PC".into()
                 }
             }
-            State::TooManyClients => "Le Pi a déjà trop de PC connectés".into(),
+            State::TooManyClients => "Le récepteur a déjà trop de PC connectés".into(),
         }
     }
 }

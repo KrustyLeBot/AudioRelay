@@ -1,0 +1,23 @@
+[package]
+name = "audiorelay-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "AudioRelay receiver for Android (native part of the app)"
+
+[lib]
+name = "audiorelay"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+# Runs the Android engine on a PC without audio device, for the end-to-end test.
+[[bin]]
+name = "audiorelay-android-sim"
+path = "src/sim.rs"
+
+[dependencies]
+audiorelay-core = { path = "../core" }
+libc = "0.2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "0.21", default-features = false }

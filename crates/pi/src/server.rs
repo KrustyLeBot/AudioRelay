@@ -15,19 +15,19 @@
 use crate::alsa::{self, Direction, Pcm, XferError};
 use crate::cards::{self, Headset};
 use crate::sysinfo;
-use audiorelay_core::auth::{self, Key};
+use audiorelay_core::auth::Key;
+use audiorelay_core::server::{net_thread, NetEvent, NetSettings, NetShared, MAX_CLIENTS};
 use audiorelay_core::jitter::{JitterBuffer, JitterConfig, PacketMeta};
 use audiorelay_core::mix::Limiter;
-use audiorelay_core::proto::{self, Kind, RejectReason};
+use audiorelay_core::proto::{self, Kind};
 use audiorelay_core::spsc;
 use audiorelay_core::stats::{Avg, LatencyWindow};
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-pub const MAX_CLIENTS: usize = 4;
 pub const STATUS_PATH: &str = "/run/audiorelay/status";
 
 /// Monotonic clock in µs (CLOCK_MONOTONIC through std).
@@ -58,27 +58,16 @@ impl Settings {
     }
 }
 
-/// Lock-free per-client values written by the net thread, read by audio.
-#[derive(Default)]
-pub struct ClientShared {
-    pub active: AtomicBool,
-    pub session: AtomicU32,
-    pub offset_us: AtomicI64,
-    pub offset_valid: AtomicBool,
-    pub capture_us: AtomicU32,
-    pub paused: AtomicBool,
-}
 
 #[derive(Default)]
 pub struct Shared {
-    pub clients: [ClientShared; MAX_CLIENTS],
+    pub net: NetShared,
     pub device_present: AtomicBool,
     pub device_lost: AtomicBool,
     pub cpu_permille: AtomicU16,
     pub link: AtomicU8,
     pub wifi_dbm: AtomicI64,
     pub wifi_quality: AtomicU8,
-    pub stop: AtomicBool,
     /// Latest human-readable status, written by the audio thread with
     /// `try_lock` (never blocks it).
     pub status: Mutex<StatusText>,
@@ -95,8 +84,13 @@ pub struct StatusText {
 
 pub enum AudioCmd {
     Device(Box<Device>),
-    ClientUp { slot: usize, addr: SocketAddr, session: u32, name: String },
-    ClientDown { slot: usize },
+    Net(NetEvent),
+}
+
+impl From<NetEvent> for AudioCmd {
+    fn from(e: NetEvent) -> Self {
+        AudioCmd::Net(e)
+    }
 }
 
 pub struct Device {
@@ -146,21 +140,6 @@ pub fn log(msg: &str) {
     eprintln!("{msg}");
 }
 
-fn random_bytes<const N: usize>() -> [u8; N] {
-    let mut b = [0u8; N];
-    use std::io::Read;
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut b);
-    } else {
-        // Fallback: time-based (only used if /dev/urandom is missing).
-        let t = now_us().to_le_bytes();
-        for (i, x) in b.iter_mut().enumerate() {
-            *x = t[i % 8] ^ (i as u8).wrapping_mul(151);
-        }
-    }
-    b
-}
-
 pub fn set_realtime(priority: i32) -> bool {
     unsafe {
         // Only `sched_priority` is read by the kernel; the other (musl
@@ -195,178 +174,6 @@ pub fn set_dscp(sock: &UdpSocket) {
 }
 
 // ---------------------------------------------------------------------------
-// Network thread.
-
-struct Pending {
-    addr: SocketAddr,
-    client_id: u64,
-    nonce_c: [u8; proto::NONCE_LEN],
-    nonce_s: [u8; proto::NONCE_LEN],
-    name: String,
-    at: u64,
-}
-
-struct ClientEntry {
-    addr: SocketAddr,
-    client_id: u64,
-    session: u32,
-    last_seen: u64,
-}
-
-pub fn net_thread(
-    sock: UdpSocket,
-    settings: Settings,
-    shared: Arc<Shared>,
-    mut queue: spsc::Producer,
-    cmd: mpsc::Sender<AudioCmd>,
-) {
-    if settings.realtime && !set_realtime(70) {
-        log("Note: could not set real-time priority for the network thread");
-    }
-    sock.set_read_timeout(Some(Duration::from_millis(100))).ok();
-    let mut pending: Vec<Pending> = Vec::new();
-    let mut clients: [Option<ClientEntry>; MAX_CLIENTS] = Default::default();
-    let mut out = [0u8; proto::MAX_PACKET];
-    let mut buf = [0u8; spsc::SLOT_BYTES];
-    let mut last_housekeeping = 0u64;
-    let mut last_unknown_reply = 0u64;
-    let fpp = settings.frames_per_packet() as u16;
-
-    while !shared.stop.load(Ordering::Relaxed) {
-        let res = sock.recv_from(&mut buf);
-        let now = now_us();
-        if now - last_housekeeping > 500_000 {
-            last_housekeeping = now;
-            pending.retain(|p| now - p.at < 5_000_000);
-            for (i, c) in clients.iter_mut().enumerate() {
-                if let Some(e) = c {
-                    if now - e.last_seen > 3_000_000 {
-                        log(&format!("Client {} timed out", e.addr));
-                        *c = None;
-                        shared.clients[i].active.store(false, Ordering::Release);
-                        let _ = cmd.send(AudioCmd::ClientDown { slot: i });
-                    }
-                }
-            }
-        }
-        let (len, from) = match res {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        let Ok((h, mut r)) = proto::read_header(&buf[..len]) else { continue };
-        let kind = Kind::from_u8(h.kind);
-        if h.version != proto::PROTOCOL_VERSION {
-            if !matches!(kind, Some(Kind::Reject) | Some(Kind::Beacon)) {
-                let n = proto::write_reject(&mut out, RejectReason::VersionMismatch);
-                let _ = sock.send_to(&out[..n], from);
-            }
-            continue;
-        }
-        let find = |clients: &[Option<ClientEntry>; MAX_CLIENTS]| {
-            clients.iter().position(|c| c.as_ref().is_some_and(|c| c.session == h.session && c.addr == from))
-        };
-        match kind {
-            Some(Kind::Audio) => {
-                if let Some(i) = find(&clients) {
-                    clients[i].as_mut().unwrap().last_seen = now;
-                    if let Some(slot) = queue.slot() {
-                        slot.data[..len].copy_from_slice(&buf[..len]);
-                        slot.len = len;
-                        slot.arrival = now;
-                        slot.tag = i as u32;
-                        queue.commit();
-                    }
-                } else if now - last_unknown_reply > 200_000 {
-                    last_unknown_reply = now;
-                    let n = proto::write_reject(&mut out, RejectReason::UnknownSession);
-                    let _ = sock.send_to(&out[..n], from);
-                }
-            }
-            Some(Kind::Ping) => {
-                let Ok(p) = proto::read_ping(&mut r) else { continue };
-                if let Some(i) = find(&clients) {
-                    clients[i].as_mut().unwrap().last_seen = now;
-                    let c = &shared.clients[i];
-                    c.offset_us.store(p.offset_us, Ordering::Relaxed);
-                    c.offset_valid.store(p.flags & proto::PING_OFFSET_VALID != 0, Ordering::Relaxed);
-                    c.capture_us.store(p.capture_us, Ordering::Relaxed);
-                    c.paused.store(p.flags & proto::PING_PAUSED != 0, Ordering::Relaxed);
-                    let pong = proto::Pong { t1: p.t1, t2: now, t3: now_us() };
-                    let n = proto::write_pong(&mut out, h.session, &pong);
-                    let _ = sock.send_to(&out[..n], from);
-                } else {
-                    let n = proto::write_reject(&mut out, RejectReason::UnknownSession);
-                    let _ = sock.send_to(&out[..n], from);
-                }
-            }
-            Some(Kind::Hello) => {
-                let Ok(m) = proto::read_hello(&mut r) else { continue };
-                if settings.key.is_none() {
-                    let n = proto::write_reject(&mut out, RejectReason::NoPassword);
-                    let _ = sock.send_to(&out[..n], from);
-                    continue;
-                }
-                pending.retain(|p| p.addr != from);
-                let nonce_s = random_bytes();
-                pending.push(Pending { addr: from, client_id: m.client_id, nonce_c: m.nonce, nonce_s, name: m.name.to_string(), at: now });
-                let n = proto::write_challenge(&mut out, &proto::Challenge { nonce: nonce_s, server_name: &settings.name });
-                let _ = sock.send_to(&out[..n], from);
-            }
-            Some(Kind::Auth) => {
-                let Ok(m) = proto::read_auth(&mut r) else { continue };
-                let Some(pi) = pending.iter().position(|p| p.addr == from && p.client_id == m.client_id) else { continue };
-                let p = pending.swap_remove(pi);
-                let key = settings.key.unwrap();
-                if !auth::mac_eq(&m.mac, &auth::client_mac(&key, &p.nonce_c, &p.nonce_s, p.client_id)) {
-                    log(&format!("Wrong password from {from}"));
-                    let n = proto::write_reject(&mut out, RejectReason::BadPassword);
-                    let _ = sock.send_to(&out[..n], from);
-                    continue;
-                }
-                // Same PC reconnecting: reuse its slot. Otherwise a free one.
-                let slot_i = clients
-                    .iter()
-                    .position(|c| c.as_ref().is_some_and(|c| c.client_id == p.client_id))
-                    .or_else(|| clients.iter().position(|c| c.is_none()));
-                let Some(si) = slot_i else {
-                    let n = proto::write_reject(&mut out, RejectReason::TooManyClients);
-                    let _ = sock.send_to(&out[..n], from);
-                    continue;
-                };
-                let mut session = u32::from_le_bytes(random_bytes());
-                if session == 0 {
-                    session = 1;
-                }
-                clients[si] = Some(ClientEntry { addr: from, client_id: p.client_id, session, last_seen: now });
-                let c = &shared.clients[si];
-                c.session.store(session, Ordering::Relaxed);
-                c.offset_valid.store(false, Ordering::Relaxed);
-                c.paused.store(false, Ordering::Relaxed);
-                c.active.store(true, Ordering::Release);
-                let _ = cmd.send(AudioCmd::ClientUp { slot: si, addr: from, session, name: p.name.clone() });
-                let w = proto::Welcome {
-                    mac: auth::server_mac(&key, &p.nonce_s, &p.nonce_c, session),
-                    frames_per_packet: fpp,
-                    mic_rate: proto::SAMPLE_RATE,
-                    server_build: audiorelay_core::BUILD,
-                };
-                let n = proto::write_welcome(&mut out, session, &w);
-                let _ = sock.send_to(&out[..n], from);
-                log(&format!("PC connected: {} ({from})", p.name));
-            }
-            Some(Kind::Bye) => {
-                if let Some(i) = find(&clients) {
-                    log(&format!("PC disconnected: {from}"));
-                    clients[i] = None;
-                    shared.clients[i].active.store(false, Ordering::Release);
-                    let _ = cmd.send(AudioCmd::ClientDown { slot: i });
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Audio thread.
 
@@ -454,7 +261,7 @@ pub fn audio_thread(
     let mut status_clients: Vec<String> = Vec::with_capacity(MAX_CLIENTS);
     let mut next_tick = now_us();
 
-    while !shared.stop.load(Ordering::Relaxed) {
+    while !shared.net.stop.load(Ordering::Relaxed) {
         // 1. Commands.
         while let Ok(c) = cmds.try_recv() {
             match c {
@@ -482,7 +289,7 @@ pub fn audio_thread(
                     shared.device_present.store(true, Ordering::Release);
                     dev = Some(d);
                 }
-                AudioCmd::ClientUp { slot, addr, session, name } => {
+                AudioCmd::Net(NetEvent::ClientUp { slot, addr, session, name }) => {
                     let s = &mut sources[slot];
                     s.active = true;
                     s.addr = Some(addr);
@@ -492,7 +299,7 @@ pub fn audio_thread(
                     s.jb.counters = Default::default();
                     s.mic_overruns_seen = mic_overruns;
                 }
-                AudioCmd::ClientDown { slot } => {
+                AudioCmd::Net(NetEvent::ClientDown { slot }) => {
                     let s = &mut sources[slot];
                     s.active = false;
                     s.addr = None;
@@ -536,8 +343,8 @@ pub fn audio_thread(
             if !s.active || h.channels as usize != proto::UPSTREAM_CHANNELS || h.frames as usize != fpp {
                 return;
             }
-            if shared.clients[d.tag as usize].offset_valid.load(Ordering::Relaxed) {
-                let off = shared.clients[d.tag as usize].offset_us.load(Ordering::Relaxed);
+            if shared.net.clients[d.tag as usize].offset_valid.load(Ordering::Relaxed) {
+                let off = shared.net.clients[d.tag as usize].offset_us.load(Ordering::Relaxed);
                 let arrival_pc = d.arrival as i64 - off;
                 let one_way = arrival_pc - (h.capture_ts as i64 + h.send_offset_us as i64);
                 s.one_way.add(one_way.max(0) as u32);
@@ -562,7 +369,7 @@ pub fn audio_thread(
                 continue;
             }
             let info = s.jb.read(&mut src_buf[..period * ch3], period, now);
-            if shared.clients[i].paused.load(Ordering::Relaxed) {
+            if shared.net.clients[i].paused.load(Ordering::Relaxed) {
                 continue;
             }
             for f in 0..period {
@@ -571,7 +378,7 @@ pub fn audio_thread(
                 chat_acc[f] += src_buf[f * ch3 + 2] as i32;
             }
             // Latency of the first frame of this period.
-            let c = &shared.clients[i];
+            let c = &shared.net.clients[i];
             if let (Some(m), true, true) = (info.meta, c.offset_valid.load(Ordering::Relaxed), measure) {
                 let off = c.offset_us.load(Ordering::Relaxed);
                 let frame_us = info.frame_offset as i64 * 1_000_000 / rate as i64;
@@ -685,7 +492,7 @@ pub fn audio_thread(
                 if !s.active {
                     continue;
                 }
-                let c = &shared.clients[i];
+                let c = &shared.net.clients[i];
                 let st = &mut stats_buf;
                 st.samples = s.latency.count;
                 st.latency_avg_us = s.latency.avg();
@@ -870,7 +677,13 @@ pub fn run(settings: Settings) -> std::io::Result<()> {
         let s = settings.clone();
         let sh = shared.clone();
         let tx = tx.clone();
-        std::thread::Builder::new().name("net".into()).stack_size(512 * 1024).spawn(move || net_thread(sock, s, sh, prod, tx))?
+        std::thread::Builder::new().name("net".into()).stack_size(512 * 1024).spawn(move || {
+            if s.realtime && !set_realtime(70) {
+                log("Note: could not set real-time priority for the network thread");
+            }
+            let ns = NetSettings { key: s.key, name: s.name.clone(), frames_per_packet: s.frames_per_packet() as u16 };
+            net_thread(sock, ns, &sh.net, prod, tx, now_us, log)
+        })?
     };
     let audio = {
         let sock = sock.try_clone()?;
