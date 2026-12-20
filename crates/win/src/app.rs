@@ -204,6 +204,7 @@ pub fn main() {
         local_enabled: AtomicBool::new(settings.local_mode()),
         local_active: AtomicBool::new(false),
         local_filter: Mutex::new(settings.local_device()),
+        cable_capture: AtomicBool::new(settings.cfg.get_bool("cable_capture", false)),
     });
     let manual = settings.cfg.get("server").and_then(discovery::parse_manual);
     let client_id = settings.client_id();

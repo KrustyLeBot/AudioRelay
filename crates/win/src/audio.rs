@@ -58,6 +58,10 @@ pub struct Shared {
     pub local_active: AtomicBool,
     /// Comma-separated words that identify the headset ("arctis").
     pub local_filter: Mutex<String>,
+    /// Experimental second capture path on the cables' recording side
+    /// (`cable_capture = 1`). Off: on VB-Cable, opening that side in
+    /// exclusive mode silences the cable for the apps playing into it.
+    pub cable_capture: AtomicBool,
 }
 
 pub(crate) struct ComGuard;
@@ -503,7 +507,11 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
             Some(Role::Chat) => devices::find(Role::InternalB),
             _ => None,
         };
-        let cable_g = twin(devices::classify(&game)).and_then(|e| unsafe { open_cable(&e.id) });
+        let cable_g = if sh.cable_capture.load(Ordering::Relaxed) {
+            twin(devices::classify(&game)).and_then(|e| unsafe { open_cable(&e.id) })
+        } else {
+            None
+        };
         let cable_c = match (&chat, &cable_g) {
             (Some(ch), Some(_)) => twin(devices::classify(ch)).and_then(|e| unsafe { open_cable(&e.id) }),
             _ => None,
@@ -514,7 +522,7 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
             (Some(g2), _, false) => (Some(g2), None),
             _ => (None, None),
         };
-        if cable_g.is_none() {
+        if cable_g.is_none() && sh.cable_capture.load(Ordering::Relaxed) {
             log("Cable recording side: no low-latency stream; loopback only");
         }
 
