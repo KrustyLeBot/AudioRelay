@@ -64,9 +64,19 @@ thread_local! {
     static PW_RESULT: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
+/// Runs `f` with the UI context. Window procedures can be re-entered (a
+/// `ShowWindow` sends `WM_SIZE` synchronously), so a busy context is skipped
+/// instead of panicking.
 fn with_ctx<R>(f: impl FnOnce(&mut Ctx) -> R) -> Option<R> {
-    CTX.with(|c| c.borrow_mut().as_mut().map(f))
+    CTX.with(|c| match c.try_borrow_mut() {
+        Ok(mut g) => g.as_mut().map(f),
+        Err(_) => None,
+    })
 }
+
+/// Edit control of the statistics window (read by its window procedure
+/// without touching the context).
+static STATUS_EDIT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 pub fn message_box(text: &str, error: bool) {
     let t = wide(text);
@@ -310,13 +320,18 @@ fn refresh(ctx: &mut Ctx) {
     }
 }
 
-fn show_status(ctx: &mut Ctx) {
+fn show_status() {
+    let Some(h) = with_ctx(|c| {
+        c.status_text.clear();
+        c.status_hwnd
+    }) else {
+        return;
+    };
     unsafe {
-        ctx.status_text.clear();
-        let _ = ShowWindow(ctx.status_hwnd, SW_SHOWNORMAL);
-        let _ = SetForegroundWindow(ctx.status_hwnd);
+        let _ = ShowWindow(h, SW_SHOWNORMAL);
+        let _ = SetForegroundWindow(h);
     }
-    refresh(ctx);
+    with_ctx(refresh);
 }
 
 fn show_menu(hwnd: HWND) {
@@ -372,9 +387,7 @@ Ces périphériques existent toujours, même quand le Pi est éteint : ces régl
 
 fn on_command(hwnd: HWND, id: usize) {
     match id {
-        ID_STATS => {
-            with_ctx(show_status);
-        }
+        ID_STATS => show_status(),
         ID_PAUSE => {
             with_ctx(|c| {
                 let p = !c.app.link.paused.load(Ordering::Relaxed);
@@ -426,9 +439,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let ev = (lp.0 & 0xFFFF) as u32;
             match ev {
                 WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(hwnd),
-                WM_LBUTTONDBLCLK | WM_LBUTTONUP => {
-                    with_ctx(show_status);
-                }
+                WM_LBUTTONDBLCLK | WM_LBUTTONUP => show_status(),
                 _ => {}
             }
             LRESULT(0)
@@ -623,8 +634,9 @@ unsafe extern "system" fn status_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_SIZE => {
             let w = (lp.0 & 0xFFFF) as i32;
             let h = ((lp.0 >> 16) & 0xFFFF) as i32;
-            if let Some(edit) = with_ctx(|c| c.status_edit) {
-                let _ = MoveWindow(edit, 0, 0, w, h, true);
+            let edit = STATUS_EDIT.load(Ordering::Relaxed);
+            if edit != 0 {
+                let _ = MoveWindow(HWND(edit as *mut _), 0, 0, w, h, true);
             }
             LRESULT(0)
         }
@@ -695,6 +707,7 @@ pub fn run(app: Arc<App>) {
         )
         .unwrap_or_default();
         SendMessageW(status_edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        STATUS_EDIT.store(status_edit.0 as isize, Ordering::Relaxed);
 
         let icons = [make_icon(IconColor::Green), make_icon(IconColor::Orange), make_icon(IconColor::Red), make_icon(IconColor::Grey)];
         let mut nid = NOTIFYICONDATAW {

@@ -870,7 +870,7 @@ pub fn run(settings: Settings) -> std::io::Result<()> {
         let s = settings.clone();
         let sh = shared.clone();
         let tx = tx.clone();
-        std::thread::Builder::new().name("net".into()).spawn(move || net_thread(sock, s, sh, prod, tx))?
+        std::thread::Builder::new().name("net".into()).stack_size(512 * 1024).spawn(move || net_thread(sock, s, sh, prod, tx))?
     };
     let audio = {
         let sock = sock.try_clone()?;
@@ -882,7 +882,7 @@ pub fn run(settings: Settings) -> std::io::Result<()> {
             realtime: settings.realtime,
             null_audio: settings.null_audio,
         };
-        std::thread::Builder::new().name("audio".into()).spawn(move || audio_thread(sock, p, sh, cons, rx))?
+        std::thread::Builder::new().name("audio".into()).stack_size(512 * 1024).spawn(move || audio_thread(sock, p, sh, cons, rx))?
     };
 
     // Discovery: mDNS + broadcast beacon.

@@ -1,1 +1,464 @@
 # AudioRelay
+
+Use a USB wireless headset anywhere in the house. The headset's USB dongle
+(today a SteelSeries Arctis 7) is plugged into a Raspberry Pi in the middle of
+the house; each Windows PC streams its audio to the Pi over the local network
+and gets the headset microphone back, with the lowest latency we can get.
+
+On the PC it behaves like a locally plugged headset: three fixed audio devices
+(**Game**, **Chat**, **Mic**) that you choose once as defaults in Windows and
+Discord and never touch again, even when the Pi is off.
+
+```
+[Desktop PC]  ─┐
+               ├── UDP (LAN, Wi-Fi or Ethernet) ──► [Raspberry Pi] ──USB──► headset dongle
+[Laptop]      ─┘   ◄────────────── microphone ────
+```
+
+- `AudioRelay.exe` (Windows): captures the virtual Game and Chat outputs,
+  sends them to the Pi, plays the headset microphone into the virtual Mic.
+  Tray icon with the live latency, statistics window, password, autostart.
+- `audiorelay` (Raspberry Pi, Linux): systemd service. Receives the audio,
+  plays it on the dongle through ALSA directly, captures the dongle's
+  microphone and sends it back to every connected PC.
+
+The step-by-step setup is at the bottom: **[Tutorial](#tutorial-from-a-blank-raspberry-pi-to-sound-in-the-headset)**.
+
+---
+
+## Features
+
+| | |
+|---|---|
+| Channels | Game (stereo), Chat (mono, like the Arctis), Mic (mono, native headset rate, uncompressed) |
+| Latency target | 10 ms from the PC's audio to "ready to play" on the Pi (5 ms on Ethernet) |
+| Audio format | PCM 16-bit, 48 kHz, no lossy codec, 2.5 ms packets by default |
+| Several PCs | Both can be connected; the Pi mixes them (integer sum + limiter, no added delay) |
+| Discovery | mDNS/DNS-SD `_audiorelay._udp.local` + UDP broadcast beacon every second. No IP address to type anywhere |
+| Security | Password set on the Pi at install, typed once on each PC (HMAC challenge/response, the password never travels) |
+| Hotplug | Headset dongle can be plugged/unplugged at any time on the Pi |
+| Measurements | Live PC→Pi latency (avg/min/max/p99 with breakdown), jitter, losses, ALSA underruns, Pi CPU, Wi-Fi signal, detected headset — in the Windows tray and with `audiorelay status` on the Pi |
+| Updates | `sudo audiorelay update` on the Pi, "Rechercher une mise à jour" in the Windows menu |
+
+## How the latency is kept low
+
+PC side
+- WASAPI loopback capture straight from the Windows mixer of the Game and Chat
+  endpoints (the virtual cable's own buffer is bypassed).
+- A silent `IAudioClient3` stream at the endpoint's **minimum engine period**
+  keeps the Windows mixer running at its lowest period (often ~3 ms instead of
+  10 ms) when the driver allows it.
+- Capture thread registered with MMCSS "Pro Audio". Packets are sent as soon
+  as 2.5 ms of audio is available, marked DSCP EF ("voice"), no retransmission.
+
+Network
+- UDP, PCM 16-bit 48 kHz, 3 channels upstream (Game L, Game R, Chat mono,
+  ≈2.3 Mbit/s), microphone mono downstream. No lossy codec: Opus would add
+  ≥5 ms and cost the Pi 1 CPU; at these packet sizes Wi-Fi airtime depends on
+  the packet count, not the size. A codec id is reserved in the protocol in
+  case measurements ever show bandwidth problems on 2.4 GHz.
+
+Pi side
+- Direct ALSA (`hw:` device) through the kernel ioctl interface: no
+  PulseAudio, no PipeWire, not even libasound. Short periods (1 ms × 3 by
+  default).
+- One real-time (`SCHED_FIFO`) audio thread, memory locked, no allocation and
+  no blocking lock in the audio loop. The network thread hands packets over
+  through a lock-free queue. Integer mixing.
+- Adaptive jitter buffer per PC: it measures how early each packet arrives
+  compared with the moment it is needed, keeps a small safety margin
+  (1 ms minimum), grows quickly when packets come late, shrinks slowly when the
+  network is calm. The same control loop compensates the clock drift between
+  each PC and the headset by dropping or repeating a single sample now and
+  then (no resampling, cheap on the Pi 1).
+- Lost packets are concealed with a short fade, never retransmitted.
+
+### Measured so far
+
+The CI runs the Pi server (with a simulated sound card) and a fake PC on the
+same machine for every commit and records the software latency, i.e. without
+Wi-Fi, without the Windows mixer and without the USB dongle:
+
+| Setting (packet / ALSA period) | Average latency PC capture → ready to play |
+|---|---|
+| 2.5 ms / 1 ms × 3 (default) | ≈ 7 ms |
+| 1 ms / 1 ms | ≈ 5 ms |
+| 2.5 ms / 2 ms × 2 | ≈ 8 ms |
+
+On the real setup, add the Wi-Fi jitter margin and the Windows mixer period
+(shown separately in the statistics window). The headset's own radio link
+(≈16 ms for the Arctis 7) comes on top and cannot be reduced.
+
+### How the latency is measured
+
+The PC and the Pi synchronise their clocks continuously (NTP-like pings, the
+sample with the smallest round-trip time wins). Each audio packet carries the
+PC timestamp of its first sample. For every period it plays, the Pi computes
+when the first sample will actually leave the ALSA buffer (now + ALSA delay)
+and derives the end-to-end latency in the PC's clock, with the breakdown
+(packetising, one-way network, jitter buffer, ALSA buffer). It sends the
+statistics back twice per second; Windows adds its own mixer period
+("capture Windows").
+
+## Decisions taken during development
+
+- **Virtual audio devices on Windows: VB-Audio cables, not our own driver.**
+  A Windows audio driver runs in the kernel and Windows 10/11 only load it if
+  Microsoft signed it (attestation signing needs a paid EV certificate and a
+  Partner Center account). No open-source signed driver offers playback
+  devices *and* a microphone that an application can feed. So AudioRelay uses
+  the signed VB-Audio drivers, installed once by the user (their licence does
+  not allow bundling them in the exe):
+  - **VB-CABLE** (free) → the microphone (`CABLE Output` becomes `AudioRelay Mic`).
+  - **VB-CABLE A+B** (donationware, you choose the price in the VB-Audio shop)
+    → Game (`CABLE-A Input`) and Chat (`CABLE-B Input`). The headset's
+    ChatMix dial then works.
+  - Free alternative to A+B: **Hi-Fi Cable** (free) → Game only; Discord then
+    plays into Game too (no separate Chat channel, ChatMix has no effect).
+
+  On first launch AudioRelay renames the cables (one UAC prompt) to
+  `AudioRelay Game`, `AudioRelay Chat` and `AudioRelay Mic`. If you refuse, it
+  still works with the original names. Endpoint IDs never change, so the
+  Windows and Discord defaults stay put. Our own signed driver remains possible
+  later without changing anything else.
+- **Several PCs:** mixed on the Pi (it costs nothing in latency). The
+  microphone is sent to every connected PC.
+- **Security:** a password chosen during `sudo audiorelay install` on the Pi,
+  typed once in each PC (stored as a derived key). Unknown devices on the LAN
+  can neither play sound nor hear the microphone.
+- **Pi binaries** are fully static (musl, no libasound), so the same file runs
+  on any Raspberry Pi OS version.
+
+## Windows: `AudioRelay.exe`
+
+One exe, no installer.
+
+- First launch: checks the VB-Audio drivers (opens the download page if
+  missing), renames the devices (one UAC prompt), enables autostart at logon
+  (`HKCU\...\Run`), shows which devices to select, then asks for the Pi
+  password.
+- Later launches: silent, tray icon only. Icon colour: green = connected,
+  orange = searching, red = needs attention (password, version), grey = paused.
+- Tooltip: `AudioRelay : 9 ms`. Menu (French): connection state, latency,
+  detected headset, *Statistiques…*, *Pause*, *Démarrage automatique*,
+  *Mot de passe du Pi…*, help for the Windows/Discord settings, renaming,
+  *Rechercher une mise à jour*, log, *Quitter*.
+- Files: `%APPDATA%\AudioRelay\config.ini` (settings; `server = <ip>` forces an
+  address if discovery is blocked) and `audiorelay.log`.
+- If the Pi is unreachable, the virtual outputs still accept audio (it is
+  dropped) and the microphone is silent. Nothing switches on the Windows side.
+
+## Raspberry Pi: `audiorelay`
+
+```
+sudo audiorelay install     # copy to /usr/local/bin, password, systemd service, tuning
+audiorelay status           # headset, PCs, latency, Wi-Fi, CPU, underruns
+sudo audiorelay update      # download the latest release and restart
+sudo audiorelay password    # change the password
+audiorelay devices          # USB sound cards found and chosen routing
+sudo audiorelay uninstall
+journalctl -u audiorelay -f # logs
+```
+
+`install` also disables Wi-Fi power saving (persistently, re-applied at every
+start), sets the CPU governor to `performance`, creates the `audiorelay`
+system user in the `audio` group and allows real-time priority.
+
+Configuration: `/etc/audiorelay/audiorelay.conf` (restart after editing:
+`sudo systemctl restart audiorelay`):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `packet_us` | 2500 | Packet duration (1000–5000 µs). Smaller = lower latency, more CPU and airtime |
+| `alsa_period_us` | 1000 | ALSA period |
+| `alsa_periods` | 3 | Periods in the ALSA buffer. 2 = 1 ms less latency, more risk of crackles on a Pi 1 |
+| `jitter_min_us` | 1000 | Smallest safety margin of the jitter buffer |
+| `name` | hostname | Name announced on the network |
+| `port` | 47800 | UDP port (the beacon uses 47801) |
+
+### Headset routing and profiles
+
+On plug-in the Pi looks at the USB sound card:
+
+| The headset exposes | Game | Chat | Mic |
+|---|---|---|---|
+| Two outputs + mic (Arctis 7) | Game output | Chat output (ChatMix works) | headset mic |
+| One output + mic | the output | mixed into it | headset mic |
+| One output, no mic | the output | mixed into it | silence |
+| Nothing plugged | ignored | ignored | silence |
+
+With two playback devices, device 0 is Game and device 1 is Chat (true for the
+Arctis 7). Override per USB id in `/etc/audiorelay/profiles.conf`, for example
+`1038:12ad = game:0 chat:1 mic:0`. `audiorelay devices` shows what was found
+(`aplay -l` and `arecord -l` show the raw ALSA view).
+
+## Building
+
+```
+cargo test                                   # all tests (Windows crate only on Windows)
+cargo build --release -p audiorelay-pi --target arm-unknown-linux-musleabihf   # Pi 1 / Zero
+cargo build --release -p audiorelay-win --target x86_64-pc-windows-msvc       # on Windows
+scripts/e2e-latency.sh target/release/audiorelay   # local end-to-end latency test
+```
+
+The Linux targets link with Rust's bundled `rust-lld` (see `.cargo/config.toml`),
+no cross toolchain needed. `audiorelay fakepc --server <ip> --password <pw>`
+is a test client that behaves like the Windows app and prints the latency the
+Pi measures; it can test a real Pi from any Linux machine.
+
+Every push to `main` runs the tests (also on an emulated ARMv6 CPU), the
+end-to-end latency test, builds all binaries and publishes a GitHub release
+named after the CI run number. `releases/latest/download/<file>` always points
+to the newest build. PC and Pi check that their protocol versions match and
+say which side to update.
+
+| Release file | For |
+|---|---|
+| `AudioRelay.exe` | Windows 10/11 x64 |
+| `audiorelay-armv6` | Raspberry Pi 1, Zero (32-bit OS) |
+| `audiorelay-armv7` | Raspberry Pi 2, 3 (32-bit OS) |
+| `audiorelay-aarch64` | Raspberry Pi 3, 4, 5, Zero 2 (64-bit OS) |
+| `audiorelay-x86_64` | Any 64-bit Linux PC (testing) |
+
+### Repository layout
+
+```
+crates/core   protocol, auth, jitter buffer, clock sync, discovery, PC connection loop (shared)
+crates/pi     Raspberry Pi server: raw ALSA, headset detection, service, install/update/status
+crates/win    Windows app: WASAPI capture/playback, VB-Audio devices, tray UI
+scripts/      end-to-end latency test
+```
+
+---
+
+# Tutorial: from a blank Raspberry Pi to sound in the headset
+
+Follow the parts in order. Plan about one hour, most of it waiting for the
+Raspberry Pi 1 (it is slow on first boot).
+
+## What you need
+
+- The Raspberry Pi 1 Model B+ and its micro-USB power supply (5 V, 2 A is plenty).
+- A microSD card (the 8 GB one is fine) and a way to plug it into the PC
+  (SD adapter or USB card reader).
+- The USB Wi-Fi key, plugged **directly** into the Pi.
+- The headset's USB dongle, on its 1 m extension cable, plugged into the Pi.
+- An Ethernet cable is handy for the first boot if the Wi-Fi key turns out not
+  to work out of the box (optional).
+- A Windows PC on the same home network.
+
+## Part 1 — Write the system on the SD card (on Windows)
+
+1. Download **Raspberry Pi Imager** from <https://www.raspberrypi.com/software/>
+   ("Download for Windows"), install it and launch it.
+2. Insert the microSD card into the PC.
+3. **Device**: choose **Raspberry Pi 1** (the B+ is a Pi 1), then **Next**.
+4. **OS**: choose **Raspberry Pi OS (other)** → **Raspberry Pi OS Lite (32-bit)**
+   (no desktop: lighter, and no PulseAudio/PipeWire). The 64-bit version does
+   not run on a Pi 1. Then **Next**.
+5. **Storage**: select the microSD card (double-check the size, it will be
+   erased), then **Next**.
+6. **Customisation** — fill every tab, it saves you plugging a screen:
+   - **Hostname**: `audiorelay`
+   - **Localisation**: capital city **Paris** (sets the time zone
+     `Europe/Paris`, the French keyboard and the Wi-Fi country `FR`).
+   - **User**: a user name and a password, for example `user` and a password
+     of your choice. You will use them for SSH.
+   - **Wi-Fi**: **secure network**, your network name (SSID) and its password.
+     This also applies to the USB Wi-Fi key: it becomes `wlan0`.
+   - **Remote access**: turn on **Enable SSH**. Choose **Use password
+     authentication** (simplest) or **Use public key authentication** if you
+     already have an SSH key on Windows (`C:\Users\<you>\.ssh\id_ed25519.pub`).
+   - **Raspberry Pi Connect**: leave off.
+7. **Writing**: check the summary, **Write**, then **I understand, erase and
+   write**. Wait for the write and the verification, then **Finish** and eject
+   the card.
+
+## Part 2 — First boot
+
+1. Put the microSD card in the Pi. Plug in the USB Wi-Fi key and the headset
+   dongle (on its extension). Plug the power supply last.
+2. Wait **5 minutes**. The first boot of a Pi 1 is long: it expands the file
+   system, applies your settings and connects to Wi-Fi (the green LED blinks
+   while it works).
+3. On Windows, open **Terminal** (or PowerShell) and connect:
+   ```
+   ssh user@audiorelay.local
+   ```
+   (replace `user` with the user name you chose). Type `yes` to accept the
+   key fingerprint the first time, then your password.
+
+   If `audiorelay.local` is not found:
+   - wait two more minutes and try again;
+   - or find the Pi's IP address in your router's device list (named
+     `audiorelay`) and use `ssh user@<that address>`;
+   - if the Pi never appears, the Wi-Fi key probably needs attention: plug an
+     Ethernet cable between the Pi and the router, connect with SSH again
+     (same command), and see "Wi-Fi key troubleshooting" below.
+
+4. Optional but recommended, update the system (on a Pi 1 this can take
+   20–40 minutes; you can also do it another day):
+   ```
+   sudo apt update && sudo apt full-upgrade -y && sudo reboot
+   ```
+   Reconnect with `ssh` after the reboot (about 2 minutes).
+
+### Check the Wi-Fi key and the headset
+
+```
+ip -brief addr          # wlan0 should be UP with an address
+iw dev wlan0 link       # Wi-Fi signal (dBm): above -65 dBm is good
+aplay -l                # the headset should be listed as a USB card
+arecord -l              # the headset microphone
+```
+
+For the Arctis 7, `aplay -l` shows one card with two devices (0 = Game,
+1 = Chat).
+
+### Wi-Fi key troubleshooting
+
+With the Pi on Ethernet:
+
+```
+lsusb                     # the key should appear here
+nmcli device status       # is there a wifi device (wlan0)?
+sudo nmcli radio wifi on
+sudo nmcli device wifi list
+sudo nmcli device wifi connect "<network name>" password "<Wi-Fi password>"
+```
+
+If `nmcli device status` shows no `wifi` device, the key's chip has no driver
+in Raspberry Pi OS: keep the Pi on Ethernet (it is also the lowest-latency
+option) or try another key. Once Wi-Fi works you can unplug the Ethernet cable;
+AudioRelay works the same on Wi-Fi or Ethernet, nothing to configure.
+
+## Part 3 — Install AudioRelay on the Pi
+
+Still in the SSH session:
+
+```
+curl -L -o audiorelay https://github.com/KrustyLeBot/AudioRelay/releases/latest/download/audiorelay-armv6
+chmod +x audiorelay
+sudo ./audiorelay install
+```
+
+(On a 64-bit Raspberry Pi OS — Pi 3/4/5 — download `audiorelay-aarch64` instead.)
+
+`install` asks you to **choose the AudioRelay password** (typed twice). You
+will type it once on each PC. Then it sets everything up and starts the
+service. Check:
+
+```
+audiorelay status
+```
+
+You should see `Service : active` and your headset, for example
+`Casque : SteelSeries Arctis 7 (Game + Chat séparés + micro)`.
+
+The Pi side is done: it starts by itself at every boot, finds the headset when
+it is plugged in, and announces itself on the network. You can close SSH
+(`exit`).
+
+## Part 4 — Windows (do it on each PC)
+
+### 4.1 Install the VB-Audio virtual cables
+
+Open <https://vb-audio.com/Cable/>.
+
+1. **VB-CABLE** (free, used for the microphone): download the **VB-CABLE
+   Driver Pack** for Windows (zip). Extract it (right-click → *Extract all*),
+   then right-click **VBCABLE_Setup_x64.exe** → **Run as administrator** →
+   **Install Driver** → OK.
+2. **Game and Chat**, choose one:
+   - **VB-CABLE A+B** (recommended: separate Game and Chat, the headset's
+     ChatMix dial works). It is donationware: on the same page, *VB-CABLE A+B*
+     → purchase, choose your contribution in the VB-Audio shop, then download
+     it from the link you receive. Extract the zip(s), right-click the setup
+     (the x64 one if there are several) → **Run as administrator** →
+     **Install Driver**.
+   - or **Hi-Fi Cable** (free, same page, *Hi-Fi Cable & ASIO Bridge*): Game
+     only; Discord will play through Game (ChatMix has no effect). Install it
+     the same way.
+3. **Restart the PC.**
+
+Nothing from VB-Audio needs to run afterwards: these are only drivers.
+
+Optional (saves a resampling step): Control Panel → **Sound** (`mmsys.cpl`),
+for each `CABLE…` device in the *Playback* and *Recording* tabs → Properties →
+Advanced → **2 channels, 16 bit, 48000 Hz**.
+
+### 4.2 Install AudioRelay
+
+1. Download **AudioRelay.exe** from
+   <https://github.com/KrustyLeBot/AudioRelay/releases/latest/download/AudioRelay.exe>.
+2. Put it in a folder of your own, for example `C:\Users\<you>\AudioRelay\`
+   (not in *Downloads*, which you may clean up; the autostart points to this
+   location).
+3. Double-click it. Windows SmartScreen may say the app is unrecognised: **More
+   info** → **Run anyway** (the exe is not code-signed).
+4. If Windows Firewall asks, allow AudioRelay on **private networks** (it
+   listens for the Pi's discovery beacon).
+5. Accept the **UAC prompt**: it only renames the cables to `AudioRelay Game`,
+   `AudioRelay Chat`, `AudioRelay Mic`.
+6. A window explains the settings to make (next step). Then AudioRelay asks
+   for the **password** you chose on the Pi.
+7. The icon near the clock turns **green**; hover it to see the latency
+   (`AudioRelay : 9 ms`).
+
+### 4.3 Choose the devices once
+
+- **Windows** → Settings → System → **Sound**:
+  - Output: **AudioRelay Game**
+  - Input: **AudioRelay Mic**
+- **Discord** → User Settings → **Voice & Video**:
+  - Output device: **AudioRelay Chat** (or **AudioRelay Game** if you
+    installed Hi-Fi Cable instead of A+B)
+  - Input device: **AudioRelay Mic**
+  - Optional: turn off Discord's *Automatic gain control* and noise suppression
+    if you prefer the raw headset microphone.
+
+These devices always exist, Pi on or off, so these settings never change
+again, even after a reboot. The menu item *Aide : réglages Windows et Discord*
+shows this list again.
+
+### 4.4 Check
+
+- Play something: you hear it in the headset.
+- Right-click the icon → **Statistiques…**: live latency (average, min, max,
+  99th percentile) with its breakdown, jitter, lost/late packets, ALSA
+  underruns, Pi CPU, Wi-Fi signal and the detected headset.
+- Talk in Discord's *Mic Test* (Voice & Video settings).
+
+For the second PC, repeat part 4 (same password). Both can stay on: the Pi
+mixes them.
+
+## Getting the lowest latency
+
+- Look at the breakdown in the statistics window:
+  - **Capture Windows** is the Windows mixer period. If it shows 10 ms, the
+    cable driver does not offer the low-latency mode; nothing more to gain
+    there.
+  - **Réseau** and **Tampon de gigue** grow with Wi-Fi jitter. Ethernet on the
+    Pi is the biggest win; otherwise keep the Pi's Wi-Fi key away from the
+    headset dongle (both use 2.4 GHz) and close to the router.
+  - **Buffer ALSA**: set `alsa_periods = 2` in `/etc/audiorelay/audiorelay.conf`
+    to save 1 ms if `audiorelay status` shows no underruns ("Coupures ALSA").
+- `packet_us = 1000` saves about 1.5 ms but quadruples the packet rate; try it
+  on Ethernet, and watch the Pi CPU in the statistics.
+- After any change: `sudo systemctl restart audiorelay`.
+
+## Troubleshooting
+
+| Symptom | What to do |
+|---|---|
+| Icon stays orange "Recherche du Raspberry Pi…" | Is the Pi on (`ssh user@audiorelay.local`, `audiorelay status`)? Some routers block discovery between Wi-Fi and Ethernet: add `server = <Pi IP address>` to `%APPDATA%\AudioRelay\config.ini` and restart AudioRelay |
+| "Mot de passe refusé" | Menu → *Mot de passe du Pi…*; on the Pi `sudo audiorelay password` sets a new one |
+| "Mettez à jour AudioRelay sur le Pi / sur ce PC" | Pi: `sudo audiorelay update`. PC: menu → *Rechercher une mise à jour* (or download the exe again) |
+| No sound, icon green | Windows output must be *AudioRelay Game*; `audiorelay status` must show the headset |
+| Crackles | Check "Coupures ALSA" and lost packets in the statistics; move the Wi-Fi key, try Ethernet, or set `alsa_periods = 3` / `jitter_min_us = 2000` |
+| Headset not detected | `audiorelay devices`; unplug/replug the dongle (hotplug is supported); see the profiles section |
+| Logs | Pi: `journalctl -u audiorelay -f`. PC: menu → *Ouvrir le journal* |
+
+## Licence
+
+MIT.
