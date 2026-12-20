@@ -11,7 +11,9 @@ pub struct CpuMeter {
 impl CpuMeter {
     /// CPU load since the previous call, per mille.
     pub fn sample(&mut self) -> u16 {
-        let Ok(text) = std::fs::read_to_string("/proc/stat") else { return 0 };
+        let Ok(text) = std::fs::read_to_string("/proc/stat") else {
+            return 0;
+        };
         let (total, idle) = parse_proc_stat(&text);
         let dt = total.saturating_sub(self.last_total);
         let di = idle.saturating_sub(self.last_idle);
@@ -26,8 +28,14 @@ impl CpuMeter {
 
 /// Returns (total, idle+iowait) jiffies from the aggregate "cpu" line.
 pub fn parse_proc_stat(text: &str) -> (u64, u64) {
-    let Some(line) = text.lines().find(|l| l.starts_with("cpu ")) else { return (0, 0) };
-    let v: Vec<u64> = line.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
+    let Some(line) = text.lines().find(|l| l.starts_with("cpu ")) else {
+        return (0, 0);
+    };
+    let v: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|x| x.parse().ok())
+        .collect();
     let total: u64 = v.iter().take(8).sum();
     let idle = v.get(3).copied().unwrap_or(0) + v.get(4).copied().unwrap_or(0);
     (total, idle)
@@ -74,19 +82,35 @@ pub struct LinkInfo {
 }
 
 pub fn link_info() -> LinkInfo {
-    let Some(iface) = default_iface() else { return LinkInfo { link: LINK_UNKNOWN, dbm: 0, quality: 255 } };
+    let Some(iface) = default_iface() else {
+        return LinkInfo {
+            link: LINK_UNKNOWN,
+            dbm: 0,
+            quality: 255,
+        };
+    };
     if !is_wireless(&iface) {
-        return LinkInfo { link: LINK_ETHERNET, dbm: 0, quality: 255 };
+        return LinkInfo {
+            link: LINK_ETHERNET,
+            dbm: 0,
+            quality: 255,
+        };
     }
     let text = std::fs::read_to_string("/proc/net/wireless").unwrap_or_default();
     let (q, dbm) = parse_wireless(&text, &iface).unwrap_or((255, 0));
-    LinkInfo { link: LINK_WIFI, dbm, quality: q }
+    LinkInfo {
+        link: LINK_WIFI,
+        dbm,
+        quality: q,
+    }
 }
 
 /// Returns (quality 0–100, signal dBm) for an interface from /proc/net/wireless.
 pub fn parse_wireless(text: &str, iface: &str) -> Option<(u8, i16)> {
     for l in text.lines().skip(2) {
-        let Some((name, rest)) = l.split_once(':') else { continue };
+        let Some((name, rest)) = l.split_once(':') else {
+            continue;
+        };
         if name.trim() != iface {
             continue;
         }

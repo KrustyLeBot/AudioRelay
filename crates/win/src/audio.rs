@@ -15,8 +15,13 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
 use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT};
-use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
-use windows::Win32::System::Threading::{AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, WaitForMultipleObjects};
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::Threading::{
+    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW,
+    WaitForMultipleObjects,
+};
 
 pub(crate) const RATE: u32 = proto::SAMPLE_RATE;
 /// Windows mixer → loopback capture (µs).
@@ -47,6 +52,9 @@ pub struct AudioStatus {
     pub local_latency_us: u32,
     pub local_underruns: u32,
     pub local_error: Option<String>,
+    /// Polling loops' wake-up interval (mean, max) in µs.
+    pub local_wake_us: (u32, u32),
+    pub capture_wake_us: (u32, u32),
     /// Which capture path is used for Game/Chat, for the stats.
     pub capture_path: String,
     /// Which virtual cables are used ("Virtual Audio Cable, 3 lignes").
@@ -96,7 +104,11 @@ impl Mmcss {
     pub(crate) fn pro_audio() -> Option<Mmcss> {
         let mut idx = 0u32;
         let name = wide("Pro Audio");
-        unsafe { AvSetMmThreadCharacteristicsW(PCWSTR(name.as_ptr()), &mut idx).ok().map(Mmcss) }
+        unsafe {
+            AvSetMmThreadCharacteristicsW(PCWSTR(name.as_ptr()), &mut idx)
+                .ok()
+                .map(Mmcss)
+        }
     }
 }
 impl Drop for Mmcss {
@@ -104,6 +116,106 @@ impl Drop for Mmcss {
         unsafe {
             let _ = AvRevertMmThreadCharacteristics(self.0);
         }
+    }
+}
+
+/// Wakes a polling loop every millisecond. Windows 11 ignores
+/// timeBeginPeriod(1) for a process with no visible window (a tray app):
+/// a plain 1 ms timeout then sleeps ~15.6 ms. A high-resolution waitable
+/// timer keeps 1 ms; without one, fall back to the timeout.
+pub(crate) struct Ticker {
+    timer: Option<HANDLE>,
+    handles: Vec<HANDLE>,
+}
+impl Ticker {
+    pub(crate) fn new() -> Ticker {
+        use windows::Win32::System::Threading::{
+            CreateWaitableTimerExW, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
+        };
+        let timer = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+        }
+        .ok();
+        if timer.is_none() {
+            log("High-resolution timer unavailable; polling with 1 ms timeouts");
+        }
+        Ticker {
+            timer,
+            handles: Vec::with_capacity(8),
+        }
+    }
+
+    /// Waits about 1 ms, or less when one of `events` fires.
+    pub(crate) fn wait(&mut self, events: &[HANDLE]) {
+        use windows::Win32::System::Threading::SetWaitableTimer;
+        unsafe {
+            if let Some(t) = self.timer {
+                let due: i64 = -10_000; // 1 ms, relative, in 100 ns units
+                if SetWaitableTimer(t, &due, 0, None, None, false).is_ok() {
+                    self.handles.clear();
+                    self.handles.extend_from_slice(events);
+                    self.handles.push(t);
+                    let _ = WaitForMultipleObjects(&self.handles, false, 20);
+                    return;
+                }
+            }
+            if events.is_empty() {
+                std::thread::sleep(Duration::from_millis(1));
+            } else {
+                let _ = WaitForMultipleObjects(events, false, 1);
+            }
+        }
+    }
+}
+impl Drop for Ticker {
+    fn drop(&mut self) {
+        if let Some(t) = self.timer {
+            unsafe {
+                let _ = CloseHandle(t);
+            }
+        }
+    }
+}
+
+/// Measures how late a polling loop wakes up (µs).
+#[derive(Default)]
+pub(crate) struct WakeStats {
+    last: u64,
+    pub(crate) max_us: u64,
+    sum_us: u64,
+    n: u64,
+}
+impl WakeStats {
+    /// Records one wake-up; returns the time since the previous one.
+    pub(crate) fn tick(&mut self, now: u64) -> u64 {
+        let d = if self.last == 0 {
+            0
+        } else {
+            now.saturating_sub(self.last)
+        };
+        self.last = now;
+        if d > 0 && d < 1_000_000 {
+            self.max_us = self.max_us.max(d);
+            self.sum_us += d;
+            self.n += 1;
+        }
+        d
+    }
+    /// (mean, max) since the last call, then starts over.
+    pub(crate) fn take(&mut self) -> (u64, u64) {
+        let r = (
+            if self.n > 0 { self.sum_us / self.n } else { 0 },
+            self.max_us,
+        );
+        self.max_us = 0;
+        self.sum_us = 0;
+        self.n = 0;
+        r
     }
 }
 
@@ -157,7 +269,11 @@ pub(crate) unsafe fn describe(f: *const WAVEFORMATEX) -> Fmt {
         let ext = &*(f as *const WAVEFORMATEXTENSIBLE);
         let sub = ext.SubFormat;
         float = sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
-        tag = if float { WAVE_FORMAT_IEEE_FLOAT } else { WAVE_FORMAT_PCM };
+        tag = if float {
+            WAVE_FORMAT_IEEE_FLOAT
+        } else {
+            WAVE_FORMAT_PCM
+        };
     }
     let _ = tag;
     let kind = match (float, w.wBitsPerSample) {
@@ -166,7 +282,12 @@ pub(crate) unsafe fn describe(f: *const WAVEFORMATEX) -> Fmt {
         (false, 24) => SampleKind::I24,
         _ => SampleKind::I32,
     };
-    Fmt { kind, channels: w.nChannels as usize, rate: w.nSamplesPerSec, block: w.nBlockAlign as usize }
+    Fmt {
+        kind,
+        channels: w.nChannels as usize,
+        rate: w.nSamplesPerSec,
+        block: w.nBlockAlign as usize,
+    }
 }
 
 /// The Windows mixer works in float and loud games go past 1.0: bend the
@@ -225,11 +346,17 @@ unsafe fn open_keepalive(dev: &IMMDevice, low_latency: bool) -> (Option<IAudioCl
         if let Ok(mix) = c3.GetMixFormat() {
             let (mut def, mut fund, mut min, mut max) = (0u32, 0u32, 0u32, 0u32);
             let rate = (*mix).nSamplesPerSec.max(1);
-            if c3.GetSharedModeEnginePeriod(mix, &mut def, &mut fund, &mut min, &mut max).is_ok() && min > 0 {
+            if c3
+                .GetSharedModeEnginePeriod(mix, &mut def, &mut fund, &mut min, &mut max)
+                .is_ok()
+                && min > 0
+            {
                 if c3.InitializeSharedAudioStream(0, min, mix, None).is_ok() && c3.Start().is_ok() {
                     CoTaskMemFree(Some(mix as *const _));
                     let us = (min as u64 * 1_000_000 / rate as u64) as u32;
-                    log(&format!("Low-latency engine period: {min} frames ({us} µs), default {def}"));
+                    log(&format!(
+                        "Low-latency engine period: {min} frames ({us} µs), default {def}"
+                    ));
                     use windows::core::Interface;
                     return (c3.cast::<IAudioClient>().ok(), us, min < def);
                 }
@@ -242,7 +369,10 @@ unsafe fn open_keepalive(dev: &IMMDevice, low_latency: bool) -> (Option<IAudioCl
         let mut def = 0i64;
         let _ = c.GetDevicePeriod(Some(&mut def), None);
         if let Ok(mix) = c.GetMixFormat() {
-            if c.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 0, 0, mix, None).is_ok() && c.Start().is_ok() {
+            if c.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 0, 0, mix, None)
+                .is_ok()
+                && c.Start().is_ok()
+            {
                 CoTaskMemFree(Some(mix as *const _));
                 return (Some(c), (def / 10) as u32, false);
             }
@@ -264,7 +394,9 @@ unsafe fn open_loopback(id: &str, low_latency: bool) -> windows::core::Result<Lo
             let (mut def, mut fund, mut min, mut max) = (0u32, 0u32, 0u32, 0u32);
             let f = describe(mix);
             let ok = f.rate == RATE
-                && c3.GetSharedModeEnginePeriod(mix, &mut def, &mut fund, &mut min, &mut max).is_ok()
+                && c3
+                    .GetSharedModeEnginePeriod(mix, &mut def, &mut fund, &mut min, &mut max)
+                    .is_ok()
                 && min > 0
                 && min < def
                 && c3.InitializeSharedAudioStream(base, min, mix, None).is_ok();
@@ -276,8 +408,19 @@ unsafe fn open_loopback(id: &str, low_latency: bool) -> windows::core::Result<Lo
                 client.SetEventHandle(event.0)?;
                 let capture: IAudioCaptureClient = client.GetService()?;
                 client.Start()?;
-                log(&format!("Low-latency loopback: {min} frames per block ({:?})", f));
-                return Ok(Loopback { client, capture, event, fmt: f, _keepalive: keep, engine_period_us: period_us, low_latency: low });
+                log(&format!(
+                    "Low-latency loopback: {min} frames per block ({:?})",
+                    f
+                ));
+                return Ok(Loopback {
+                    client,
+                    capture,
+                    event,
+                    fmt: f,
+                    _keepalive: keep,
+                    engine_period_us: period_us,
+                    low_latency: low,
+                });
             }
             log("Low-latency loopback refused; using the 10 ms loopback");
         }
@@ -294,7 +437,9 @@ unsafe fn open_loopback(id: &str, low_latency: bool) -> windows::core::Result<Lo
     ) {
         Ok(()) => describe(&want),
         Err(e) => {
-            log(&format!("Loopback with conversion refused ({e}); using the mix format"));
+            log(&format!(
+                "Loopback with conversion refused ({e}); using the mix format"
+            ));
             let mix = client.GetMixFormat()?;
             let f = describe(mix);
             let r = client.Initialize(AUDCLNT_SHAREMODE_SHARED, base, 200_000, 0, mix, None);
@@ -313,7 +458,15 @@ unsafe fn open_loopback(id: &str, low_latency: bool) -> windows::core::Result<Lo
     client.SetEventHandle(event.0)?;
     let capture: IAudioCaptureClient = client.GetService()?;
     client.Start()?;
-    Ok(Loopback { client, capture, event, fmt, _keepalive: keep, engine_period_us: period_us, low_latency: low })
+    Ok(Loopback {
+        client,
+        capture,
+        event,
+        fmt,
+        _keepalive: keep,
+        engine_period_us: period_us,
+        low_latency: low,
+    })
 }
 
 /// Interleaved ring with the capture time of its first frame.
@@ -325,7 +478,11 @@ struct Ring {
 
 impl Ring {
     fn new(channels: usize) -> Ring {
-        Ring { data: VecDeque::with_capacity(RATE as usize * channels), channels, head_ts: 0 }
+        Ring {
+            data: VecDeque::with_capacity(RATE as usize * channels),
+            channels,
+            head_ts: 0,
+        }
     }
     fn frames(&self) -> usize {
         self.data.len() / self.channels
@@ -357,8 +514,15 @@ struct Volume {
 
 impl Volume {
     fn open(id: &str) -> Volume {
-        let ep = devices::device_by_id(id).ok().and_then(|d| unsafe { d.Activate(CLSCTX_ALL, None) }.ok());
-        let mut v = Volume { ep, gain: 1.0, target: 1.0, last_poll: 0 };
+        let ep = devices::device_by_id(id)
+            .ok()
+            .and_then(|d| unsafe { d.Activate(CLSCTX_ALL, None) }.ok());
+        let mut v = Volume {
+            ep,
+            gain: 1.0,
+            target: 1.0,
+            last_poll: 0,
+        };
         v.poll(u64::MAX);
         v.gain = v.target;
         v
@@ -375,7 +539,11 @@ impl Volume {
             let muted = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
             // The dB level follows the slider like Windows does on real cards.
             let db = ep.GetMasterVolumeLevel().unwrap_or(0.0);
-            self.target = if muted { 0.0 } else { 10f32.powf(db / 20.0).clamp(0.0, 1.0) };
+            self.target = if muted {
+                0.0
+            } else {
+                10f32.powf(db / 20.0).clamp(0.0, 1.0)
+            };
         }
     }
 
@@ -408,7 +576,10 @@ struct History {
 
 impl History {
     fn new() -> History {
-        History { data: VecDeque::with_capacity(HIST_FRAMES), end_ts: 0 }
+        History {
+            data: VecDeque::with_capacity(HIST_FRAMES),
+            end_ts: 0,
+        }
     }
     /// Appends the frames the ring gained since it held `before` frames.
     fn push(&mut self, ring: &Ring, before: usize) {
@@ -446,7 +617,12 @@ impl LagJob {
         if a.data.len() < Self::WINDOW + Self::RESERVE || b.data.len() < HIST_FRAMES / 2 {
             return None;
         }
-        Some(LagJob { a: a.data.iter().copied().collect(), a_end: a.end_ts, b: b.data.iter().copied().collect(), b_end: b.end_ts })
+        Some(LagJob {
+            a: a.data.iter().copied().collect(),
+            a_end: a.end_ts,
+            b: b.data.iter().copied().collect(),
+            b_end: b.end_ts,
+        })
     }
 
     /// Returns (cable delay µs, correlation).
@@ -457,7 +633,12 @@ impl LagJob {
         // Index in b of the same timestamp.
         let jb = self.b.len() as f64 - (self.b_end as f64 - seg_ts) * fr;
         let base = jb.round() as isize;
-        let (lag, c) = audiorelay_core::lag::find_lag(&self.a[s..s + Self::WINDOW], &self.b, base, -480..=1920)?;
+        let (lag, c) = audiorelay_core::lag::find_lag(
+            &self.a[s..s + Self::WINDOW],
+            &self.b,
+            base,
+            -480..=1920,
+        )?;
         let frames = (base + lag) as f64 - jb;
         Some(((frames / fr) as i64, c))
     }
@@ -474,9 +655,13 @@ unsafe fn open_cable(id: &str, vac: bool) -> Option<Loopback> {
         let f = describe(mix);
         let (mut def, mut fund, mut min, mut max) = (0u32, 0u32, 0u32, 0u32);
         let ok = f.rate == RATE
-            && c3.GetSharedModeEnginePeriod(mix, &mut def, &mut fund, &mut min, &mut max).is_ok()
+            && c3
+                .GetSharedModeEnginePeriod(mix, &mut def, &mut fund, &mut min, &mut max)
+                .is_ok()
             && min > 0
-            && c3.InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, min, mix, None).is_ok();
+            && c3
+                .InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, min, mix, None)
+                .is_ok();
         CoTaskMemFree(Some(mix as *const _));
         if !ok {
             log(&format!("VAC recording side: low-latency stream refused (format {f:?}, periods default {def} min {min})"));
@@ -487,15 +672,39 @@ unsafe fn open_cable(id: &str, vac: bool) -> Option<Loopback> {
         client.SetEventHandle(event.0).ok()?;
         let capture: IAudioCaptureClient = client.GetService().ok()?;
         client.Start().ok()?;
-        log(&format!("VAC recording side: {min} frames per block (default {def}) ({f:?})"));
-        return Some(Loopback { client, capture, event, fmt: f, _keepalive: None, engine_period_us: 0, low_latency: true });
+        log(&format!(
+            "VAC recording side: {min} frames per block (default {def}) ({f:?})"
+        ));
+        return Some(Loopback {
+            client,
+            capture,
+            event,
+            fmt: f,
+            _keepalive: None,
+            engine_period_us: 0,
+            low_latency: true,
+        });
     }
-    let formats = [pcm16(2, RATE), crate::local::pcm(2, 24), crate::local::pcm(2, 32)];
+    let formats = [
+        pcm16(2, RATE),
+        crate::local::pcm(2, 24),
+        crate::local::pcm(2, 32),
+    ];
     let (client, fmt, frames) = crate::local::open_exclusive(&dev, &formats, "cable capture")?;
     let capture: IAudioCaptureClient = client.GetService().ok()?;
     client.Start().ok()?;
-    log(&format!("Cable recording side '{id}': exclusive, {frames} frames per period"));
-    Some(Loopback { client, capture, event: Event::new().ok()?, fmt, _keepalive: None, engine_period_us: 0, low_latency: true })
+    log(&format!(
+        "Cable recording side '{id}': exclusive, {frames} frames per period"
+    ));
+    Some(Loopback {
+        client,
+        capture,
+        event: Event::new().ok()?,
+        fmt,
+        _keepalive: None,
+        engine_period_us: 0,
+        low_latency: true,
+    })
 }
 
 /// Drains one loopback stream into a ring. Returns the number of blocks
@@ -508,7 +717,12 @@ unsafe fn open_cable(id: &str, vac: bool) -> Option<Loopback> {
 /// loopback block is new when it arrives, not one block old, and the rest
 /// of the block is ahead of time. A cable's recording side is a real-time
 /// stream instead: its first frame is one block old.
-unsafe fn drain(lb: &Loopback, ring: &mut Ring, mono: bool, fresh: bool) -> windows::core::Result<(u32, u32)> {
+unsafe fn drain(
+    lb: &Loopback,
+    ring: &mut Ring,
+    mono: bool,
+    fresh: bool,
+) -> windows::core::Result<(u32, u32)> {
     let (mut blocks, mut total) = (0u32, 0u32);
     loop {
         let n = lb.capture.GetNextPacketSize()?;
@@ -519,7 +733,8 @@ unsafe fn drain(lb: &Loopback, ring: &mut Ring, mono: bool, fresh: bool) -> wind
         let mut frames = 0u32;
         let mut flags = 0u32;
         let mut qpc = 0u64;
-        lb.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
+        lb.capture
+            .GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
         blocks += 1;
         total += frames;
         let frames = frames as usize;
@@ -531,13 +746,21 @@ unsafe fn drain(lb: &Loopback, ring: &mut Ring, mono: bool, fresh: bool) -> wind
             // The first frame was captured at least `frames` ago; never
             // trust a later time from the driver.
             let latest = now.saturating_sub(frames as u64 * 1_000_000 / RATE as u64);
-            if qpc > 0 { (qpc / 10).min(latest) } else { latest }
+            if qpc > 0 {
+                (qpc / 10).min(latest)
+            } else {
+                latest
+            }
         };
         // Timestamp of the ring head, derived from this packet's timestamp.
         let before = ring.frames() as u64;
         ring.head_ts = ts.saturating_sub(before * 1_000_000 / RATE as u64);
         for f in 0..frames {
-            let (l, r) = if silent { (0, 0) } else { (sample(data, &lb.fmt, f, 0), sample(data, &lb.fmt, f, 1)) };
+            let (l, r) = if silent {
+                (0, 0)
+            } else {
+                (sample(data, &lb.fmt, f, 0), sample(data, &lb.fmt, f, 1))
+            };
             if mono {
                 ring.data.push_back(((l as i32 + r as i32) / 2) as i16);
             } else {
@@ -571,7 +794,10 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
     while !sh.stop.load(Ordering::Relaxed) {
         let gen = sh.device_gen.load(Ordering::Relaxed);
         let Some(lay) = devices::layout() else {
-            set_capture_error(&sh, Some("Aucun câble virtuel : installez Virtual Audio Cable (voir le README)".into()));
+            set_capture_error(
+                &sh,
+                Some("Aucun câble virtuel : installez Virtual Audio Cable (voir le README)".into()),
+            );
             sleep_unless_stopped(&sh, 5000);
             continue;
         };
@@ -603,7 +829,10 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
         {
             let mut st = sh.status.lock().unwrap();
             st.game = game.name.clone();
-            st.chat = chat.as_ref().map(|c| c.name.clone()).unwrap_or_else(|| "mixé dans Game (pas de câble Chat séparé)".into());
+            st.chat = chat
+                .as_ref()
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| "mixé dans Game (pas de câble Chat séparé)".into());
             st.engine_period_us = g.engine_period_us;
             st.low_latency = g.low_latency;
             st.capture_error = None;
@@ -623,7 +852,13 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
         // fastest (~9 ms mixer → AudioRelay), its recording side ~14 ms
         // slower. Recording side only with cable_capture = 1.
         let use_rec = sh.cable_capture.load(Ordering::Relaxed);
-        let cable_g = if use_rec { lay.game_rec.as_ref().and_then(|e| unsafe { open_cable(&e.id, vac) }) } else { None };
+        let cable_g = if use_rec {
+            lay.game_rec
+                .as_ref()
+                .and_then(|e| unsafe { open_cable(&e.id, vac) })
+        } else {
+            None
+        };
         let cable_c = match (&lay.chat_rec, &cable_g) {
             (Some(ch), Some(_)) => unsafe { open_cable(&ch.id, vac) },
             _ => None,
@@ -644,8 +879,14 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
         let mut lb_chat = Ring::new(1);
         let mut cb_game = Ring::new(2);
         let mut cb_chat = Ring::new(1);
+        let mut ticker = Ticker::new();
+        let mut wake = WakeStats::default();
+        let mut wake_report = now_us();
         let mut events: Vec<HANDLE> = vec![g.event.0];
-        for l in [c.as_ref(), cable_g.as_ref(), cable_c.as_ref()].into_iter().flatten() {
+        for l in [c.as_ref(), cable_g.as_ref(), cable_c.as_ref()]
+            .into_iter()
+            .flatten()
+        {
             events.push(l.event.0);
         }
         let (mut lb_blocks, mut lb_frames, mut cb_blocks, mut cb_frames) = (0u64, 0u64, 0u64, 0u64);
@@ -675,10 +916,21 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
                 break None;
             }
             // The loopback event only fires once per client period (10 ms):
-            // poll every millisecond (timeBeginPeriod(1) is set at start) so
-            // each block leaves as soon as it exists.
-            unsafe {
-                let _ = WaitForMultipleObjects(&events, false, 1);
+            // poll every millisecond so each block leaves as soon as it exists.
+            ticker.wait(&events);
+            let woke = now_us();
+            wake.tick(woke);
+            if woke.saturating_sub(wake_report) > 10_000_000 {
+                wake_report = woke;
+                let (mean, max) = wake.take();
+                if let Ok(mut st) = sh.status.try_lock() {
+                    st.capture_wake_us = (mean as u32, max as u32);
+                }
+                if max > 5_000 {
+                    log(&format!(
+                        "Capture loop woke late: mean {mean} µs, max {max} µs"
+                    ));
+                }
             }
             let before = lb_game.frames();
             match unsafe { drain(&g, &mut lb_game, false, true) } {
@@ -757,7 +1009,11 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
             // nothing. 1 ms of hysteresis.
             if let (Some(d), true) = (vb_delay, cb_chunk_us > 0) {
                 let cable_cost = d + cb_chunk_us;
-                let want = if use_cable { cable_cost < 1_000 } else { cable_cost < -1_000 };
+                let want = if use_cable {
+                    cable_cost < 1_000
+                } else {
+                    cable_cost < -1_000
+                };
                 if want != use_cable {
                     use_cable = want;
                     log(&format!("Capture path: {} (VB delay {d} µs, cable blocks {cb_chunk_us} µs, loopback blocks {lb_chunk_us} µs)", if want { "cable" } else { "loopback" }));
@@ -766,9 +1022,17 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
             if let Ok(mut st) = sh.status.try_lock() {
                 st.capture_chunk_us = if use_cable { cb_chunk_us } else { lb_chunk_us } as u32;
                 st.capture_path = match (use_cable, vb_delay, cable_g.is_some()) {
-                    (true, Some(d), _) => format!("côté enregistrement du câble (délai du câble {:.1} ms)", d as f64 / 1000.0),
-                    (false, Some(d), _) => format!("loopback (côté enregistrement : {:.1} ms de délai, plus lent)", d as f64 / 1000.0),
-                    (false, None, true) => "loopback (mesure du côté enregistrement : en attente de son)".into(),
+                    (true, Some(d), _) => format!(
+                        "côté enregistrement du câble (délai du câble {:.1} ms)",
+                        d as f64 / 1000.0
+                    ),
+                    (false, Some(d), _) => format!(
+                        "loopback (côté enregistrement : {:.1} ms de délai, plus lent)",
+                        d as f64 / 1000.0
+                    ),
+                    (false, None, true) => {
+                        "loopback (mesure du côté enregistrement : en attente de son)".into()
+                    }
                     _ if vac => "loopback Virtual Audio Cable (le chemin le plus rapide)".into(),
                     _ => "loopback".into(),
                 };
@@ -776,7 +1040,11 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
             let (game_ring, chat_ring, shift) = if use_cable {
                 lb_game.clear();
                 lb_chat.clear();
-                (&mut cb_game, &mut cb_chat, vb_delay.unwrap_or(0).max(0) as u64)
+                (
+                    &mut cb_game,
+                    &mut cb_chat,
+                    vb_delay.unwrap_or(0).max(0) as u64,
+                )
             } else {
                 cb_game.clear();
                 cb_chat.clear();
@@ -784,7 +1052,11 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
             };
 
             let is_local = sh.local_active.load(Ordering::Relaxed);
-            let fpp = if is_local { crate::local::FRAMES_PER_PACKET } else { sh.link.frames_per_packet() };
+            let fpp = if is_local {
+                crate::local::FRAMES_PER_PACKET
+            } else {
+                sh.link.frames_per_packet()
+            };
             if fpp == 0 {
                 // Not connected: keep the rings short.
                 game_ring.clear();
@@ -797,7 +1069,10 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
             // dropped backlog). Instead Chat runs a block behind Game, with
             // no gaps: start once a block plus a packet is queued, restart
             // only if it runs dry, trim if it piles up.
-            let block = (if use_cable { cb_chunk_us } else { lb_chunk_us }.max(1_000) as usize * RATE as usize / 1_000_000).max(fpp);
+            let block = (if use_cable { cb_chunk_us } else { lb_chunk_us }.max(1_000) as usize
+                * RATE as usize
+                / 1_000_000)
+                .max(fpp);
             if c.is_some() {
                 if !chat_live && chat_ring.frames() >= block + fpp {
                     chat_live = true;
@@ -832,7 +1107,8 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
                 let h = AudioHeader {
                     seq,
                     capture_ts: ts,
-                    send_offset_us: (now as i64 - ts as i64).clamp(i16::MIN as i64, i16::MAX as i64) as i16,
+                    send_offset_us: (now as i64 - ts as i64).clamp(i16::MIN as i64, i16::MAX as i64)
+                        as i16,
                     codec: proto::Codec::Pcm16 as u8,
                     channels: proto::UPSTREAM_CHANNELS as u8,
                     frames: fpp as u16,
@@ -840,8 +1116,17 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
                 };
                 if is_local {
                     if let Some(slot) = local.slot() {
-                        let h = AudioHeader { seq: local_seq, ..h };
-                        slot.len = proto::write_audio(&mut slot.data, proto::Kind::Audio, 0, &h, &pkt[..fpp * 3]);
+                        let h = AudioHeader {
+                            seq: local_seq,
+                            ..h
+                        };
+                        slot.len = proto::write_audio(
+                            &mut slot.data,
+                            proto::Kind::Audio,
+                            0,
+                            &h,
+                            &pkt[..fpp * 3],
+                        );
                         slot.arrival = now;
                         local.commit();
                         local_seq = local_seq.wrapping_add(1);
@@ -931,7 +1216,9 @@ unsafe fn capture_keepalive(id: &str) -> Option<IAudioClient> {
     let c3: IAudioClient3 = dev.Activate(CLSCTX_ALL, None).ok()?;
     let mix = c3.GetMixFormat().ok()?;
     let (mut def, mut fund, mut min, mut max) = (0u32, 0u32, 0u32, 0u32);
-    let ok = c3.GetSharedModeEnginePeriod(mix, &mut def, &mut fund, &mut min, &mut max).is_ok()
+    let ok = c3
+        .GetSharedModeEnginePeriod(mix, &mut def, &mut fund, &mut min, &mut max)
+        .is_ok()
         && min > 0
         && min < def
         && c3.InitializeSharedAudioStream(0, min, mix, None).is_ok()
@@ -945,7 +1232,11 @@ unsafe fn capture_keepalive(id: &str) -> Option<IAudioClient> {
     c3.cast().ok()
 }
 
-unsafe fn open_mic_out(id: &str, source: Option<&devices::Endpoint>, rate: u32) -> windows::core::Result<MicOut> {
+unsafe fn open_mic_out(
+    id: &str,
+    source: Option<&devices::Endpoint>,
+    rate: u32,
+) -> windows::core::Result<MicOut> {
     let dev = devices::device_by_id(id)?;
     let cap_keep = source.and_then(|e| capture_keepalive(&e.id));
     // Low latency first: IAudioClient3 in the mix format, at the smallest
@@ -956,14 +1247,28 @@ unsafe fn open_mic_out(id: &str, source: Option<&devices::Endpoint>, rate: u32) 
         if let Ok(mix) = c3.GetMixFormat() {
             let f = describe(mix);
             let (mut def, mut fund, mut min, mut max) = (0u32, 0u32, 0u32, 0u32);
-            let got = c3.GetSharedModeEnginePeriod(mix, &mut def, &mut fund, &mut min, &mut max).is_ok() && min > 0;
+            let got = c3
+                .GetSharedModeEnginePeriod(mix, &mut def, &mut fund, &mut min, &mut max)
+                .is_ok()
+                && min > 0;
             let want = rate * 3 / 1000;
             let fund = fund.max(1);
-            let period = if min >= want { min } else { (min + (want - min).div_ceil(fund) * fund).min(max.max(min)) };
+            let period = if min >= want {
+                min
+            } else {
+                (min + (want - min).div_ceil(fund) * fund).min(max.max(min))
+            };
             let ok = f.rate == rate
                 && got
                 && period < def
-                && c3.InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, period, mix, None).is_ok();
+                && c3
+                    .InitializeSharedAudioStream(
+                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                        period,
+                        mix,
+                        None,
+                    )
+                    .is_ok();
             let min = period;
             CoTaskMemFree(Some(mix as *const _));
             if ok {
@@ -974,13 +1279,25 @@ unsafe fn open_mic_out(id: &str, source: Option<&devices::Endpoint>, rate: u32) 
                 let render: IAudioRenderClient = client.GetService()?;
                 let buffer_frames = client.GetBufferSize()?;
                 client.Start()?;
-                log(&format!("Low-latency mic playback: {min} frames per period ({f:?})"));
-                return Ok(MicOut { client, render, event, buffer_frames, period_frames: min, fmt: f, _capture_keepalive: cap_keep });
+                log(&format!(
+                    "Low-latency mic playback: {min} frames per period ({f:?})"
+                ));
+                return Ok(MicOut {
+                    client,
+                    render,
+                    event,
+                    buffer_frames,
+                    period_frames: min,
+                    fmt: f,
+                    _capture_keepalive: cap_keep,
+                });
             }
         }
     }
     let fmt = pcm16(1, rate);
-    let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
     let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
     let mut def = 0i64;
     let mut min = 0i64;
@@ -992,7 +1309,15 @@ unsafe fn open_mic_out(id: &str, source: Option<&devices::Endpoint>, rate: u32) 
     let buffer_frames = client.GetBufferSize()?;
     let period_frames = ((def.max(10_000) as u64 * rate as u64) / 10_000_000) as u32;
     client.Start()?;
-    Ok(MicOut { client, render, event, buffer_frames, period_frames: period_frames.max(1), fmt: describe(&fmt), _capture_keepalive: cap_keep })
+    Ok(MicOut {
+        client,
+        render,
+        event,
+        buffer_frames,
+        period_frames: period_frames.max(1),
+        fmt: describe(&fmt),
+        _capture_keepalive: cap_keep,
+    })
 }
 
 /// Plays the microphone into the virtual cable: from the network (`queue`)
@@ -1008,7 +1333,9 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer, mut local: spsc::C
         let lay = devices::layout();
         let source = lay.as_ref().and_then(|l| l.mic_source.clone());
         let Some(sink) = lay.and_then(|l| l.mic_sink) else {
-            sh.status.lock().unwrap().mic_error = Some("Pas de micro virtuel : panneau Virtual Audio Cable → Cables = 3 → Set".into());
+            sh.status.lock().unwrap().mic_error = Some(
+                "Pas de micro virtuel : panneau Virtual Audio Cable → Cables = 3 → Set".into(),
+            );
             // Keep the queue empty meanwhile.
             queue.drain(|_| {});
             local.drain(|_| {});
@@ -1020,21 +1347,30 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer, mut local: spsc::C
             Ok(o) => o,
             Err(e) => {
                 log(&format!("Cannot open mic output: {e}"));
-                sh.status.lock().unwrap().mic_error = Some(format!("Micro virtuel inaccessible : {}", e.message()));
+                sh.status.lock().unwrap().mic_error =
+                    Some(format!("Micro virtuel inaccessible : {}", e.message()));
                 sleep_unless_stopped(&sh, 3000);
                 continue;
             }
         };
-        log(&format!("Mic playback into '{}' at {rate} Hz, buffer {} frames", sink.name, out.buffer_frames));
+        log(&format!(
+            "Mic playback into '{}' at {rate} Hz, buffer {} frames",
+            sink.name, out.buffer_frames
+        ));
         {
             let mut st = sh.status.lock().unwrap();
-            st.mic = source.as_ref().map(|e| e.name.clone()).unwrap_or_else(|| sink.name.clone());
+            st.mic = source
+                .as_ref()
+                .map(|e| e.name.clone())
+                .unwrap_or_else(|| sink.name.clone());
             st.mic_error = None;
         }
         // Keep two engine periods queued, and never less than 6 ms: with
         // VAC's 1 ms period two periods (2 ms) were shorter than the cable's
         // own 3 ms transfer interval and the microphone crackled.
-        let target = (out.period_frames * 2).max(rate * 6 / 1000).min(out.buffer_frames);
+        let target = (out.period_frames * 2)
+            .max(rate * 6 / 1000)
+            .min(out.buffer_frames);
         let (mut mic_lat_sum, mut mic_lat_n) = (0i64, 0i64);
         let mut was_local = sh.local_active.load(Ordering::Relaxed);
         let err: Option<windows::core::Error> = loop {
@@ -1050,12 +1386,20 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer, mut local: spsc::C
                 was_local = is_local;
                 jb = None;
             }
-            let (src, other) = if is_local { (&mut local, &mut queue) } else { (&mut queue, &mut local) };
+            let (src, other) = if is_local {
+                (&mut local, &mut queue)
+            } else {
+                (&mut queue, &mut local)
+            };
             other.drain(|_| {});
             let mut reopen = false;
             src.drain(|d| {
-                let Ok((_, mut r)) = proto::read_header(&d.data[..d.len]) else { return };
-                let Ok((h, payload)) = proto::read_audio(&mut r) else { return };
+                let Ok((_, mut r)) = proto::read_header(&d.data[..d.len]) else {
+                    return;
+                };
+                let Ok((h, payload)) = proto::read_audio(&mut r) else {
+                    return;
+                };
                 if h.channels != 1 {
                     return;
                 }
@@ -1064,12 +1408,24 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer, mut local: spsc::C
                     reopen = true;
                     return;
                 }
-                let need_new = jb.as_ref().is_none_or(|j| j.config().frames_per_packet != h.frames as usize || j.config().sample_rate != h.sample_rate);
+                let need_new = jb.as_ref().is_none_or(|j| {
+                    j.config().frames_per_packet != h.frames as usize
+                        || j.config().sample_rate != h.sample_rate
+                });
                 if need_new {
                     let min_us = if is_local { 1_000 } else { 3_000 };
-                    jb = Some(JitterBuffer::new(JitterConfig::new(1, h.frames as usize, h.sample_rate, min_us)));
+                    jb = Some(JitterBuffer::new(JitterConfig::new(
+                        1,
+                        h.frames as usize,
+                        h.sample_rate,
+                        min_us,
+                    )));
                 }
-                let meta = PacketMeta { capture_ts: h.capture_ts, send_offset_us: h.send_offset_us, arrival: d.arrival };
+                let meta = PacketMeta {
+                    capture_ts: h.capture_ts,
+                    send_offset_us: h.send_offset_us,
+                    arrival: d.arrival,
+                };
                 jb.as_mut().unwrap().insert(h.seq, meta, payload);
             });
             if reopen {
@@ -1090,9 +1446,17 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer, mut local: spsc::C
                     let now = now_us();
                     let info = j.read(&mut scratch[..n], n, now);
                     // Local packets carry this PC's clock: no offset.
-                    if let (Some(m), true) = (info.meta, is_local || sh.link.offset_valid.load(Ordering::Relaxed)) {
-                        let off = if is_local { 0 } else { sh.link.offset_us.load(Ordering::Relaxed) };
-                        let captured = m.capture_ts as i64 - off + info.frame_offset as i64 * 1_000_000 / rate as i64;
+                    if let (Some(m), true) = (
+                        info.meta,
+                        is_local || sh.link.offset_valid.load(Ordering::Relaxed),
+                    ) {
+                        let off = if is_local {
+                            0
+                        } else {
+                            sh.link.offset_us.load(Ordering::Relaxed)
+                        };
+                        let captured = m.capture_ts as i64 - off
+                            + info.frame_offset as i64 * 1_000_000 / rate as i64;
                         let plays = now as i64 + padding as i64 * 1_000_000 / rate as i64;
                         let lat = plays - captured;
                         if lat > 0 && lat < 1_000_000 {
@@ -1120,7 +1484,10 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer, mut local: spsc::C
                 mic_lat_n = 0;
             }
             if let Ok(mut st) = sh.status.try_lock() {
-                st.mic_fill_us = jb.as_ref().map(|j| (j.fill_frames().max(0) as u64 * 1_000_000 / rate as u64) as u32).unwrap_or(0);
+                st.mic_fill_us = jb
+                    .as_ref()
+                    .map(|j| (j.fill_frames().max(0) as u64 * 1_000_000 / rate as u64) as u32)
+                    .unwrap_or(0);
                 st.mic_underruns = jb.as_ref().map(|j| j.counters.underruns).unwrap_or(0);
             }
         };

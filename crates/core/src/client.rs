@@ -16,7 +16,11 @@ use std::time::Duration;
 pub enum State {
     Searching,
     Connecting(SocketAddrV4),
-    Connected { addr: SocketAddrV4, server_name: String, server_build: u32 },
+    Connected {
+        addr: SocketAddrV4,
+        server_name: String,
+        server_build: u32,
+    },
     NoPasswordSet,
     WrongPassword,
     PiRefusedNoPassword,
@@ -77,7 +81,10 @@ fn unpack(v: u64) -> Option<SocketAddrV4> {
     if v == 0 {
         return None;
     }
-    Some(SocketAddrV4::new(((v >> 16) as u32).into(), (v & 0xFFFF) as u16))
+    Some(SocketAddrV4::new(
+        ((v >> 16) as u32).into(),
+        (v & 0xFFFF) as u16,
+    ))
 }
 
 impl Link {
@@ -112,18 +119,27 @@ impl Link {
 
     /// Sends one upstream audio packet. No allocation, no lock.
     pub fn send_audio(&self, buf: &mut [u8], h: &AudioHeader, samples: &[i16]) -> bool {
-        let Some(dest) = unpack(self.dest.load(Ordering::Acquire)) else { return false };
+        let Some(dest) = unpack(self.dest.load(Ordering::Acquire)) else {
+            return false;
+        };
         if self.paused.load(Ordering::Relaxed) {
             return false;
         }
-        let n = proto::write_audio(buf, Kind::Audio, self.session.load(Ordering::Acquire), h, samples);
+        let n = proto::write_audio(
+            buf,
+            Kind::Audio,
+            self.session.load(Ordering::Acquire),
+            h,
+            samples,
+        );
         self.sock.send_to(&buf[..n], dest).is_ok()
     }
 
     fn set_connected(&self, dest: Option<SocketAddrV4>, session: u32, fpp: u32) {
         self.session.store(session, Ordering::Release);
         self.fpp.store(fpp, Ordering::Release);
-        self.dest.store(dest.map(pack).unwrap_or(0), Ordering::Release);
+        self.dest
+            .store(dest.map(pack).unwrap_or(0), Ordering::Release);
     }
 }
 
@@ -156,7 +172,9 @@ pub fn run(
     stop: &AtomicBool,
     now: fn() -> u64,
 ) {
-    link.sock.set_read_timeout(Some(Duration::from_millis(50))).ok();
+    link.sock
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .ok();
     let mut buf = [0u8; proto::MAX_PACKET];
     let mut out = [0u8; proto::MAX_PACKET];
     let mut state = State::Searching;
@@ -208,7 +226,14 @@ pub fn run(
                     server = Some(addr);
                     nonce_counter += 1;
                     nonce_c = make_nonce(cfg.client_id, t, nonce_counter);
-                    let n = proto::write_hello(&mut out, &proto::Hello { client_id: cfg.client_id, nonce: nonce_c, name: &cfg.name });
+                    let n = proto::write_hello(
+                        &mut out,
+                        &proto::Hello {
+                            client_id: cfg.client_id,
+                            nonce: nonce_c,
+                            name: &cfg.name,
+                        },
+                    );
                     let _ = link.sock.send_to(&out[..n], addr);
                     last_send = t;
                     set_state(State::Connecting(addr), &mut state, handler);
@@ -260,15 +285,21 @@ pub fn run(
         }
 
         // Receive.
-        let Ok((n, from)) = link.sock.recv_from(&mut buf) else { continue };
+        let Ok((n, from)) = link.sock.recv_from(&mut buf) else {
+            continue;
+        };
         let arrival = now();
         let SocketAddr::V4(from) = from else { continue };
         if Some(from) != server {
             continue;
         }
-        let Ok((h, mut r)) = proto::read_header(&buf[..n]) else { continue };
+        let Ok((h, mut r)) = proto::read_header(&buf[..n]) else {
+            continue;
+        };
         if h.kind == Kind::Reject as u8 {
-            let Ok((reason, theirs)) = proto::read_reject(&mut r) else { continue };
+            let Ok((reason, theirs)) = proto::read_reject(&mut r) else {
+                continue;
+            };
             match RejectReason::from_u8(reason) {
                 Some(RejectReason::BadPassword) => {
                     link.set_connected(None, 0, 0);
@@ -283,7 +314,11 @@ pub fn run(
                 Some(RejectReason::VersionMismatch) => {
                     link.set_connected(None, 0, 0);
                     retry_at = arrival + 10_000_000;
-                    set_state(State::VersionMismatch(proto::PROTOCOL_VERSION, theirs), &mut state, handler);
+                    set_state(
+                        State::VersionMismatch(proto::PROTOCOL_VERSION, theirs),
+                        &mut state,
+                        handler,
+                    );
                 }
                 Some(RejectReason::TooManyClients) => {
                     link.set_connected(None, 0, 0);
@@ -312,9 +347,17 @@ pub fn run(
                 if !matches!(state, State::Connecting(_)) {
                     continue;
                 }
-                let (Ok(c), Some(k)) = (proto::read_challenge(&mut r), key) else { continue };
+                let (Ok(c), Some(k)) = (proto::read_challenge(&mut r), key) else {
+                    continue;
+                };
                 let mac = auth::client_mac(&k, &nonce_c, &c.nonce, cfg.client_id);
-                let n = proto::write_auth(&mut out, &proto::Auth { client_id: cfg.client_id, mac });
+                let n = proto::write_auth(
+                    &mut out,
+                    &proto::Auth {
+                        client_id: cfg.client_id,
+                        mac,
+                    },
+                );
                 let _ = link.sock.send_to(&out[..n], from);
                 // Remember the server nonce to check the Welcome.
                 nonce_s_pending = Some(c.nonce);
@@ -325,8 +368,12 @@ pub fn run(
                 if !matches!(state, State::Connecting(_)) {
                     continue;
                 }
-                let (Ok(w), Some(k)) = (proto::read_welcome(&mut r), key) else { continue };
-                let Some(nonce_s) = nonce_s_pending else { continue };
+                let (Ok(w), Some(k)) = (proto::read_welcome(&mut r), key) else {
+                    continue;
+                };
+                let Some(nonce_s) = nonce_s_pending else {
+                    continue;
+                };
                 if !auth::mac_eq(&w.mac, &auth::server_mac(&k, &nonce_s, &nonce_c, h.session)) {
                     // Not our Pi (or tampering): ignore.
                     continue;
@@ -338,10 +385,20 @@ pub fn run(
                 last_rx = arrival;
                 last_send = 0; // ping right away
                 let server_name = server_name_pending.clone();
-                set_state(State::Connected { addr: from, server_name, server_build: w.server_build }, &mut state, handler);
+                set_state(
+                    State::Connected {
+                        addr: from,
+                        server_name,
+                        server_build: w.server_build,
+                    },
+                    &mut state,
+                    handler,
+                );
             }
             Some(Kind::Pong) if h.session == session => {
-                let Ok(p) = proto::read_pong(&mut r) else { continue };
+                let Ok(p) = proto::read_pong(&mut r) else {
+                    continue;
+                };
                 clock.add(p.t1, p.t2, p.t3, arrival);
                 if let Some(o) = clock.offset() {
                     link.offset_us.store(o, Ordering::Relaxed);
@@ -350,7 +407,9 @@ pub fn run(
                 last_rx = arrival;
             }
             Some(Kind::Mic) if h.session == session => {
-                let Ok((ah, payload)) = proto::read_audio(&mut r) else { continue };
+                let Ok((ah, payload)) = proto::read_audio(&mut r) else {
+                    continue;
+                };
                 last_rx = arrival;
                 handler.on_mic(&ah, payload, arrival);
             }

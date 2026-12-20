@@ -23,15 +23,22 @@ impl Config {
     }
 
     pub fn load(path: &std::path::Path) -> Config {
-        std::fs::read_to_string(path).map(|t| Config::parse(&t)).unwrap_or_default()
+        std::fs::read_to_string(path)
+            .map(|t| Config::parse(&t))
+            .unwrap_or_default()
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.values.get(key).map(|s| s.as_str()).filter(|s| !s.is_empty())
+        self.values
+            .get(key)
+            .map(|s| s.as_str())
+            .filter(|s| !s.is_empty())
     }
 
     pub fn get_or<T: std::str::FromStr>(&self, key: &str, default: T) -> T {
-        self.get(key).and_then(|v| v.parse().ok()).unwrap_or(default)
+        self.get(key)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
     }
 
     pub fn get_bool(&self, key: &str, default: bool) -> bool {

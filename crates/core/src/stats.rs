@@ -21,7 +21,13 @@ impl Default for LatencyWindow {
 
 impl LatencyWindow {
     pub fn new() -> Self {
-        LatencyWindow { bins: Box::new([0; BINS]), count: 0, sum: 0, min: u32::MAX, max: 0 }
+        LatencyWindow {
+            bins: Box::new([0; BINS]),
+            count: 0,
+            sum: 0,
+            min: u32::MAX,
+            max: 0,
+        }
     }
 
     pub fn clear(&mut self) {
@@ -42,10 +48,18 @@ impl LatencyWindow {
     }
 
     pub fn avg(&self) -> u32 {
-        if self.count == 0 { 0 } else { (self.sum / self.count as u64) as u32 }
+        if self.count == 0 {
+            0
+        } else {
+            (self.sum / self.count as u64) as u32
+        }
     }
     pub fn min(&self) -> u32 {
-        if self.count == 0 { 0 } else { self.min }
+        if self.count == 0 {
+            0
+        } else {
+            self.min
+        }
     }
     pub fn max(&self) -> u32 {
         self.max
@@ -81,7 +95,11 @@ impl Avg {
         self.n += 1;
     }
     pub fn get(&self) -> u32 {
-        if self.n == 0 { 0 } else { (self.sum / self.n as i64).max(0) as u32 }
+        if self.n == 0 {
+            0
+        } else {
+            (self.sum / self.n as i64).max(0) as u32
+        }
     }
     pub fn clear(&mut self) {
         *self = Avg::default();

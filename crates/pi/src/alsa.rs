@@ -108,7 +108,11 @@ impl HwParams {
             m.bits = [u32::MAX; 8];
         }
         for i in p.intervals.iter_mut() {
-            *i = SndInterval { min: 0, max: u32::MAX, flags: 0 };
+            *i = SndInterval {
+                min: 0,
+                max: u32::MAX,
+                flags: 0,
+            };
         }
         p.rmask = u32::MAX;
         p.cmask = 0;
@@ -187,7 +191,12 @@ pub fn device_path(card: u32, device: u32, dir: Direction) -> String {
 fn open_fd(card: u32, device: u32, dir: Direction) -> io::Result<c_int> {
     let path = CString::new(device_path(card, device, dir)).unwrap();
     // Non-blocking open so that a busy device fails instead of hanging.
-    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+    let fd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -203,12 +212,17 @@ pub fn probe(card: u32, device: u32, dir: Direction) -> io::Result<Caps> {
     let r = ioctl(fd, HW_REFINE, &mut *p as *mut HwParams as *mut c_void);
     unsafe { libc::close(fd) };
     r?;
-    Ok(Caps { channels: p.get(SNDRV_PCM_HW_PARAM_CHANNELS), rate: p.get(SNDRV_PCM_HW_PARAM_RATE) })
+    Ok(Caps {
+        channels: p.get(SNDRV_PCM_HW_PARAM_CHANNELS),
+        rate: p.get(SNDRV_PCM_HW_PARAM_RATE),
+    })
 }
 
 /// Checks whether an exact rate is accepted.
 pub fn supports_rate(card: u32, device: u32, dir: Direction, channels: u32, rate: u32) -> bool {
-    let Ok(fd) = open_fd(card, device, dir) else { return false };
+    let Ok(fd) = open_fd(card, device, dir) else {
+        return false;
+    };
     let mut p = HwParams::any();
     p.set_mask(SNDRV_PCM_HW_PARAM_ACCESS, SNDRV_PCM_ACCESS_RW_INTERLEAVED);
     p.set_mask(SNDRV_PCM_HW_PARAM_FORMAT, SNDRV_PCM_FORMAT_S16_LE);
@@ -234,13 +248,31 @@ impl Pcm {
         blocking: bool,
     ) -> io::Result<Pcm> {
         let fd = open_fd(card, device, dir)?;
-        let pcm = Pcm { fd, dir, channels, rate, period: 0, buffer: 0 };
+        let pcm = Pcm {
+            fd,
+            dir,
+            channels,
+            rate,
+            period: 0,
+            buffer: 0,
+        };
         pcm.configure(channels, rate, period_frames, periods, blocking)
     }
 
-    fn configure(mut self, channels: u32, rate: u32, period_frames: u32, periods: u32, blocking: bool) -> io::Result<Pcm> {
+    fn configure(
+        mut self,
+        channels: u32,
+        rate: u32,
+        period_frames: u32,
+        periods: u32,
+        blocking: bool,
+    ) -> io::Result<Pcm> {
         let periods = periods.max(2);
-        let try_params = |period_min: u32, period_max: u32, per_min: u32, per_max: u32| -> io::Result<Box<HwParams>> {
+        let try_params = |period_min: u32,
+                          period_max: u32,
+                          per_min: u32,
+                          per_max: u32|
+         -> io::Result<Box<HwParams>> {
             let mut p = HwParams::any();
             p.set_mask(SNDRV_PCM_HW_PARAM_ACCESS, SNDRV_PCM_ACCESS_RW_INTERLEAVED);
             p.set_mask(SNDRV_PCM_HW_PARAM_FORMAT, SNDRV_PCM_FORMAT_S16_LE);
@@ -316,7 +348,11 @@ impl Pcm {
     }
 
     fn xfer(&self, req: c_ulong, buf: *mut c_void, frames: usize) -> Result<usize, XferError> {
-        let mut x = XferI { result: 0, buf, frames: frames as c_ulong };
+        let mut x = XferI {
+            result: 0,
+            buf,
+            frames: frames as c_ulong,
+        };
         match ioctl(self.fd, req, &mut x as *mut XferI as *mut c_void) {
             Ok(()) => Ok(x.result.max(0) as usize),
             Err(e) => match e.raw_os_error() {

@@ -20,7 +20,10 @@ impl Limiter {
     pub fn new(sample_rate: u32) -> Self {
         // Recover from -6 dB to 0 dB in ~50 ms.
         let frames = (sample_rate as i64 / 20).max(1);
-        Limiter { gain: UNITY, release_step: (UNITY / 2 / frames).max(1) }
+        Limiter {
+            gain: UNITY,
+            release_step: (UNITY / 2 / frames).max(1),
+        }
     }
 
     pub fn gain_q16(&self) -> i64 {
@@ -30,7 +33,10 @@ impl Limiter {
     /// Processes `acc` (interleaved, `channels` wide) into `out`.
     pub fn process(&mut self, acc: &[i32], out: &mut [i16], channels: usize) {
         debug_assert_eq!(acc.len(), out.len());
-        for (fa, fo) in acc.chunks_exact(channels).zip(out.chunks_exact_mut(channels)) {
+        for (fa, fo) in acc
+            .chunks_exact(channels)
+            .zip(out.chunks_exact_mut(channels))
+        {
             let peak = fa.iter().map(|v| (*v as i64).abs()).max().unwrap_or(0);
             if self.gain < UNITY {
                 self.gain = (self.gain + self.release_step).min(UNITY);
@@ -39,7 +45,11 @@ impl Limiter {
                 self.gain = CEILING * UNITY / peak;
             }
             for (a, o) in fa.iter().zip(fo.iter_mut()) {
-                let v = if self.gain == UNITY { *a as i64 } else { (*a as i64 * self.gain) >> 16 };
+                let v = if self.gain == UNITY {
+                    *a as i64
+                } else {
+                    (*a as i64 * self.gain) >> 16
+                };
                 *o = v.clamp(i16::MIN as i64, i16::MAX as i64) as i16;
             }
         }
@@ -65,7 +75,11 @@ mod tests {
         let acc = vec![60_000i32; 200];
         let mut out = vec![0i16; 200];
         l.process(&acc, &mut out, 2);
-        assert!(out.iter().all(|&v| v <= 32_000 && v > 31_000), "{:?}", &out[..8]);
+        assert!(
+            out.iter().all(|&v| v <= 32_000 && v > 31_000),
+            "{:?}",
+            &out[..8]
+        );
         // Recovers afterwards.
         let quiet = vec![100i32; 48_000];
         let mut out = vec![0i16; 48_000];

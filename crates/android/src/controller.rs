@@ -41,9 +41,24 @@ struct CbCtx {
     lost: AtomicBool,
 }
 
-unsafe extern "C" fn data_cb(_s: *mut AAudioStream, user: *mut c_void, data: *mut c_void, n: i32) -> i32 {
+unsafe extern "C" fn data_cb(
+    _s: *mut AAudioStream,
+    user: *mut c_void,
+    data: *mut c_void,
+    n: i32,
+) -> i32 {
     let ctx = &mut *(user as *mut CbCtx);
-    let CbCtx { renderer, input, in_ch, in_float, out_ch, out_float, tmp, in_f32, lost } = ctx;
+    let CbCtx {
+        renderer,
+        input,
+        in_ch,
+        in_float,
+        out_ch,
+        out_float,
+        tmp,
+        in_f32,
+        lost,
+    } = ctx;
     let (input, in_ch, in_float, out_ch) = (*input, *in_ch, *in_float, *out_ch);
     let total = n.max(0) as usize;
     let mut done = 0usize;
@@ -55,7 +70,12 @@ unsafe extern "C" fn data_cb(_s: *mut AAudioStream, user: *mut c_void, data: *mu
             }
             let frames = (buf.len() / in_ch).min(in_f32.len() / in_ch);
             let r = if in_float {
-                let r = aaudio::AAudioStream_read(input, in_f32.as_mut_ptr() as *mut c_void, frames as i32, 0);
+                let r = aaudio::AAudioStream_read(
+                    input,
+                    in_f32.as_mut_ptr() as *mut c_void,
+                    frames as i32,
+                    0,
+                );
                 if r > 0 {
                     for i in 0..r as usize * in_ch {
                         buf[i] = (in_f32[i] * 32767.0).clamp(-32768.0, 32767.0) as i16;
@@ -72,13 +92,21 @@ unsafe extern "C" fn data_cb(_s: *mut AAudioStream, user: *mut c_void, data: *mu
             r as i64
         };
         if *out_float {
-            renderer.render(&mut tmp[..k * out_ch], out_ch, k, OutputLatency::Stream, &mut mic);
-            let dst = std::slice::from_raw_parts_mut((data as *mut f32).add(done * out_ch), k * out_ch);
+            renderer.render(
+                &mut tmp[..k * out_ch],
+                out_ch,
+                k,
+                OutputLatency::Stream,
+                &mut mic,
+            );
+            let dst =
+                std::slice::from_raw_parts_mut((data as *mut f32).add(done * out_ch), k * out_ch);
             for (d, s) in dst.iter_mut().zip(tmp.iter()) {
                 *d = *s as f32 / 32768.0;
             }
         } else {
-            let dst = std::slice::from_raw_parts_mut((data as *mut i16).add(done * out_ch), k * out_ch);
+            let dst =
+                std::slice::from_raw_parts_mut((data as *mut i16).add(done * out_ch), k * out_ch);
             renderer.render(dst, out_ch, k, OutputLatency::Stream, &mut mic);
         }
         done += k;
@@ -101,7 +129,10 @@ impl Controller {
     pub fn start(shared: Arc<Shared>, renderer: Box<Renderer>) -> Controller {
         let stop = Arc::new(AtomicBool::new(false));
         let st = stop.clone();
-        let thread = std::thread::Builder::new().name("ar-streams".into()).spawn(move || run(shared, renderer, st)).ok();
+        let thread = std::thread::Builder::new()
+            .name("ar-streams".into())
+            .spawn(move || run(shared, renderer, st))
+            .ok();
         Controller { stop, thread }
     }
 
@@ -137,7 +168,16 @@ fn run(shared: Arc<Shared>, renderer: Box<Renderer>, stop: Arc<AtomicBool>) {
         lost: AtomicBool::new(false),
     });
     let ctx_ptr: *mut CbCtx = &mut *ctx;
-    let mut st = Streams { out: std::ptr::null_mut(), input: std::ptr::null_mut(), out_rate: 48000, in_rate: 48000, burst: 0, xruns_base: 0, last_xruns: 0, in_xruns: 0 };
+    let mut st = Streams {
+        out: std::ptr::null_mut(),
+        input: std::ptr::null_mut(),
+        out_rate: 48000,
+        in_rate: 48000,
+        burst: 0,
+        xruns_base: 0,
+        last_xruns: 0,
+        in_xruns: 0,
+    };
     let mut opened_gen = u64::MAX;
     let mut retry_at = Instant::now();
     let mut last_ts = Instant::now();
@@ -188,11 +228,24 @@ fn close_all(st: &mut Streams, shared: &Shared) {
     i.mic_detail.clear();
 }
 
-fn open_all(st: &mut Streams, c: &mut CbCtx, ctx_ptr: *mut CbCtx, dev: &Devices, shared: &Shared) -> Result<(), String> {
+fn open_all(
+    st: &mut Streams,
+    c: &mut CbCtx,
+    ctx_ptr: *mut CbCtx,
+    dev: &Devices,
+    shared: &Shared,
+) -> Result<(), String> {
     // Microphone first, so that it is running when the output callback reads it.
     c.in_ch = 0;
     if dev.in_id > 0 {
-        let req = aaudio::Request { direction: aaudio::DIRECTION_INPUT, device_id: dev.in_id, channels: 1, data_cb: None, error_cb: Some(error_cb), user: ctx_ptr as *mut c_void };
+        let req = aaudio::Request {
+            direction: aaudio::DIRECTION_INPUT,
+            device_id: dev.in_id,
+            channels: 1,
+            data_cb: None,
+            error_cb: Some(error_cb),
+            user: ctx_ptr as *mut c_void,
+        };
         match aaudio::open(&req) {
             Ok(s) => unsafe {
                 let ch = aaudio::AAudioStream_getChannelCount(s).clamp(1, 2) as usize;
@@ -202,7 +255,10 @@ fn open_all(st: &mut Streams, c: &mut CbCtx, ctx_ptr: *mut CbCtx, dev: &Devices,
                 if r != aaudio::OK {
                     let mut s = s;
                     aaudio::close(&mut s);
-                    log(&format!("Micro : démarrage impossible ({})", aaudio::result_text(r)));
+                    log(&format!(
+                        "Micro : démarrage impossible ({})",
+                        aaudio::result_text(r)
+                    ));
                 } else {
                     st.input = s;
                     st.in_xruns = 0;
@@ -213,7 +269,10 @@ fn open_all(st: &mut Streams, c: &mut CbCtx, ctx_ptr: *mut CbCtx, dev: &Devices,
                     i.mic_detail = aaudio::describe(s);
                 }
             },
-            Err(e) => log(&format!("Micro {} : ouverture impossible ({e})", dev.in_name)),
+            Err(e) => log(&format!(
+                "Micro {} : ouverture impossible ({e})",
+                dev.in_name
+            )),
         }
     }
     c.renderer.mic_started(st.in_rate.max(8000) as u32, c.in_ch);
@@ -231,7 +290,10 @@ fn open_all(st: &mut Streams, c: &mut CbCtx, ctx_ptr: *mut CbCtx, dev: &Devices,
     unsafe {
         st.out_rate = aaudio::AAudioStream_getSampleRate(s);
         if st.out_rate != 48000 {
-            return Err(format!("la sortie impose {} Hz au lieu de 48000 Hz", st.out_rate));
+            return Err(format!(
+                "la sortie impose {} Hz au lieu de 48000 Hz",
+                st.out_rate
+            ));
         }
         let ch = aaudio::AAudioStream_getChannelCount(s);
         if !(1..=8).contains(&ch) {
@@ -247,23 +309,41 @@ fn open_all(st: &mut Streams, c: &mut CbCtx, ctx_ptr: *mut CbCtx, dev: &Devices,
         st.last_xruns = 0;
         set_fallback(st, shared);
         c.renderer.output_started(st.out_rate as u32);
-        c.renderer.headset_label = if dev.out_id > 0 { dev.out_name.clone() } else { String::new() };
+        c.renderer.headset_label = if dev.out_id > 0 {
+            dev.out_name.clone()
+        } else {
+            String::new()
+        };
         c.renderer.route_label = format!(
             "Android, Game + Chat mélangés, {} canal(aux), rafale {:.1} ms, {}",
             ch,
             st.burst as f64 * 1000.0 / st.out_rate as f64,
-            if aaudio::AAudioStream_getSharingMode(s) == aaudio::SHARING_MODE_EXCLUSIVE { "exclusif MMAP" } else { "partagé" }
+            if aaudio::AAudioStream_getSharingMode(s) == aaudio::SHARING_MODE_EXCLUSIVE {
+                "exclusif MMAP"
+            } else {
+                "partagé"
+            }
         );
         let r = aaudio::AAudioStream_requestStart(s);
         if r != aaudio::OK {
-            return Err(format!("démarrage de la sortie : {}", aaudio::result_text(r)));
+            return Err(format!(
+                "démarrage de la sortie : {}",
+                aaudio::result_text(r)
+            ));
         }
     }
     let mut i = shared.streams.lock().unwrap();
-    i.output = if dev.out_name.is_empty() { "sortie par défaut du téléphone".into() } else { dev.out_name.clone() };
+    i.output = if dev.out_name.is_empty() {
+        "sortie par défaut du téléphone".into()
+    } else {
+        dev.out_name.clone()
+    };
     i.output_detail = aaudio::describe(s);
     i.error.clear();
-    log(&format!("Sortie ouverte : {} ({})", i.output, i.output_detail));
+    log(&format!(
+        "Sortie ouverte : {} ({})",
+        i.output, i.output_detail
+    ));
     if !i.mic.is_empty() {
         log(&format!("Micro ouvert : {} ({})", i.mic, i.mic_detail));
     }
@@ -273,7 +353,10 @@ fn open_all(st: &mut Streams, c: &mut CbCtx, ctx_ptr: *mut CbCtx, dev: &Devices,
 /// Latency estimate while AAudio gives no timestamp: the queued buffer.
 fn set_fallback(st: &Streams, shared: &Shared) {
     let size = unsafe { aaudio::AAudioStream_getBufferSizeInFrames(st.out) }.max(0) as u64;
-    shared.out_fallback_us.store((size * 1_000_000 / st.out_rate.max(1) as u64) as u32, Ordering::Relaxed);
+    shared.out_fallback_us.store(
+        (size * 1_000_000 / st.out_rate.max(1) as u64) as u32,
+        Ordering::Relaxed,
+    );
 }
 
 fn supervise(st: &mut Streams, shared: &Shared) {
@@ -295,7 +378,9 @@ fn supervise(st: &mut Streams, shared: &Shared) {
             }
             let x = aaudio::AAudioStream_getXRunCount(st.input);
             if x > st.in_xruns {
-                shared.mic_overruns.fetch_add((x - st.in_xruns) as u32, Ordering::Relaxed);
+                shared
+                    .mic_overruns
+                    .fetch_add((x - st.in_xruns) as u32, Ordering::Relaxed);
                 st.in_xruns = x;
             }
         }
@@ -303,12 +388,17 @@ fn supervise(st: &mut Streams, shared: &Shared) {
         let x = aaudio::AAudioStream_getXRunCount(st.out);
         if x > st.last_xruns {
             st.last_xruns = x;
-            shared.underruns.store(st.xruns_base + x as u32, Ordering::Relaxed);
+            shared
+                .underruns
+                .store(st.xruns_base + x as u32, Ordering::Relaxed);
             let size = aaudio::AAudioStream_getBufferSizeInFrames(st.out);
             let cap = aaudio::AAudioStream_getBufferCapacityInFrames(st.out);
             if size + st.burst <= cap && size < st.burst * 8 {
                 let n = aaudio::AAudioStream_setBufferSizeInFrames(st.out, size + st.burst);
-                log(&format!("Coupure de la sortie : tampon agrandi à {n} trames ({:.1} ms)", n as f64 * 1000.0 / st.out_rate as f64));
+                log(&format!(
+                    "Coupure de la sortie : tampon agrandi à {n} trames ({:.1} ms)",
+                    n as f64 * 1000.0 / st.out_rate as f64
+                ));
                 set_fallback(st, shared);
                 if let Ok(mut i) = shared.streams.lock() {
                     i.output_detail = aaudio::describe(st.out);

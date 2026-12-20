@@ -92,7 +92,11 @@ fn ioctl(fd: c_int, req: c_ulong, arg: *mut c_void) -> io::Result<()> {
 }
 
 fn name(id: &ElemId) -> String {
-    let n = id.name.iter().position(|&b| b == 0).unwrap_or(id.name.len());
+    let n = id
+        .name
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(id.name.len());
     String::from_utf8_lossy(&id.name[..n]).into_owned()
 }
 
@@ -165,6 +169,9 @@ mod tests {
         assert_eq!(std::mem::size_of::<ElemId>(), 64);
         assert_eq!(std::mem::size_of::<ElemInfo>(), 272);
         let long = std::mem::size_of::<c_long>();
-        assert_eq!(std::mem::size_of::<ElemValue>(), if long == 8 { 1224 } else { 712 });
+        assert_eq!(
+            std::mem::size_of::<ElemValue>(),
+            if long == 8 { 1224 } else { 712 }
+        );
     }
 }

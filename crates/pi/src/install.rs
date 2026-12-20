@@ -67,7 +67,9 @@ wifi.powersave = 2
 
 fn require_root() -> io::Result<()> {
     if unsafe { libc::geteuid() } != 0 {
-        return Err(io::Error::other("cette commande doit être lancée avec sudo"));
+        return Err(io::Error::other(
+            "cette commande doit être lancée avec sudo",
+        ));
     }
     Ok(())
 }
@@ -118,7 +120,9 @@ fn ask_password() -> io::Result<String> {
         }
     }
     loop {
-        let a = read_secret("Choisissez le mot de passe AudioRelay (à retaper une fois sur chaque PC) : ")?;
+        let a = read_secret(
+            "Choisissez le mot de passe AudioRelay (à retaper une fois sur chaque PC) : ",
+        )?;
         if a.chars().count() < 4 {
             println!("Au moins 4 caractères, s'il vous plaît.");
             continue;
@@ -145,7 +149,13 @@ fn save_config(c: &Config) -> io::Result<()> {
 }
 
 fn defaults(c: &mut Config) {
-    for (k, v) in [("packet_us", "2500"), ("alsa_period_us", "1000"), ("alsa_periods", "3"), ("jitter_min_us", "500"), ("port", "47800")] {
+    for (k, v) in [
+        ("packet_us", "2500"),
+        ("alsa_period_us", "1000"),
+        ("alsa_periods", "3"),
+        ("jitter_min_us", "500"),
+        ("port", "47800"),
+    ] {
         if c.get(k).is_none() {
             c.set(k, v);
         }
@@ -163,13 +173,18 @@ pub fn password() -> io::Result<()> {
     defaults(&mut c);
     save_config(&c)?;
     let _ = quiet("systemctl", &["restart", "audiorelay"]);
-    println!("Mot de passe enregistré. Tapez-le dans AudioRelay sur chaque PC (icône > Mot de passe).");
+    println!(
+        "Mot de passe enregistré. Tapez-le dans AudioRelay sur chaque PC (icône > Mot de passe)."
+    );
     Ok(())
 }
 
 pub fn install() -> io::Result<()> {
     require_root()?;
-    println!("Installation d'AudioRelay ({})", audiorelay_core::version_string());
+    println!(
+        "Installation d'AudioRelay ({})",
+        audiorelay_core::version_string()
+    );
 
     // 1. Binary.
     let me = std::env::current_exe()?;
@@ -183,7 +198,18 @@ pub fn install() -> io::Result<()> {
 
     // 2. Service user, member of `audio`.
     if !quiet("id", &[SERVICE_USER]) {
-        if !run_cmd("useradd", &["--system", "--no-create-home", "--shell", "/usr/sbin/nologin", "--groups", "audio", SERVICE_USER]) {
+        if !run_cmd(
+            "useradd",
+            &[
+                "--system",
+                "--no-create-home",
+                "--shell",
+                "/usr/sbin/nologin",
+                "--groups",
+                "audio",
+                SERVICE_USER,
+            ],
+        ) {
             return Err(io::Error::other("useradd a échoué"));
         }
     } else {
@@ -243,9 +269,13 @@ pub fn uninstall() -> io::Result<()> {
 /// wireless interfaces, CPU governor `performance`.
 pub fn tune(verbose: bool) {
     for iface in crate::sysinfo::wireless_ifaces() {
-        let ok = quiet("iw", &["dev", &iface, "set", "power_save", "off"]) || quiet("iwconfig", &[&iface, "power", "off"]);
+        let ok = quiet("iw", &["dev", &iface, "set", "power_save", "off"])
+            || quiet("iwconfig", &[&iface, "power", "off"]);
         if verbose {
-            log(&format!("Wi-Fi power save off on {iface}: {}", if ok { "ok" } else { "failed" }));
+            log(&format!(
+                "Wi-Fi power save off on {iface}: {}",
+                if ok { "ok" } else { "failed" }
+            ));
         }
     }
     if let Ok(rd) = std::fs::read_dir("/sys/devices/system/cpu") {
@@ -274,7 +304,10 @@ pub fn update() -> io::Result<()> {
         return Err(io::Error::other("le binaire téléchargé ne démarre pas"));
     }
     std::fs::rename(&tmp, BIN_PATH)?;
-    println!("Nouvelle version : {}", String::from_utf8_lossy(&out.stdout).trim());
+    println!(
+        "Nouvelle version : {}",
+        String::from_utf8_lossy(&out.stdout).trim()
+    );
     // The unit may have changed between versions: rewrite it.
     if Path::new(UNIT_PATH).exists() {
         std::fs::write(UNIT_PATH, UNIT)?;

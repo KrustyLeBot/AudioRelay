@@ -55,8 +55,16 @@ pub struct Headset {
 
 impl Headset {
     pub fn route_label(&self) -> String {
-        let mut s = String::from(if self.chat.is_some() { "Game + Chat séparés" } else { "Game + Chat mixés" });
-        s.push_str(if self.mic.is_some() { " + micro" } else { ", sans micro" });
+        let mut s = String::from(if self.chat.is_some() {
+            "Game + Chat séparés"
+        } else {
+            "Game + Chat mixés"
+        });
+        s.push_str(if self.mic.is_some() {
+            " + micro"
+        } else {
+            ", sans micro"
+        });
         s
     }
 }
@@ -73,11 +81,19 @@ pub fn parse_profiles(text: &str) -> Vec<(String, ProfileEntry)> {
     let mut out = Vec::new();
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
-        let Some((id, rest)) = line.split_once('=') else { continue };
+        let Some((id, rest)) = line.split_once('=') else {
+            continue;
+        };
         let mut e = ProfileEntry::default();
         for tok in rest.split_whitespace() {
-            let Some((k, v)) = tok.split_once(':') else { continue };
-            let val = if v == "none" { None } else { v.parse::<u32>().ok() };
+            let Some((k, v)) = tok.split_once(':') else {
+                continue;
+            };
+            let val = if v == "none" {
+                None
+            } else {
+                v.parse::<u32>().ok()
+            };
             match k {
                 "game" => e.game = val,
                 "chat" => e.chat = Some(val),
@@ -103,17 +119,31 @@ pub struct CardInfo {
 /// Lists USB cards from `/proc/asound`.
 pub fn list_usb_cards(root: &Path) -> Vec<CardInfo> {
     let mut out = Vec::new();
-    let Ok(text) = std::fs::read_to_string(root.join("cards")) else { return out };
+    let Ok(text) = std::fs::read_to_string(root.join("cards")) else {
+        return out;
+    };
     for line in text.lines() {
         // " 1 [Arctis7        ]: USB-Audio - SteelSeries Arctis 7"
         let t = line.trim_start();
-        let Some(idx) = t.split_whitespace().next().and_then(|s| s.parse::<u32>().ok()) else { continue };
+        let Some(idx) = t
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
         if !t.contains("USB-Audio") {
             continue;
         }
-        let name = t.split_once(" - ").map(|(_, n)| n.trim().to_string()).unwrap_or_default();
+        let name = t
+            .split_once(" - ")
+            .map(|(_, n)| n.trim().to_string())
+            .unwrap_or_default();
         let dir = root.join(format!("card{idx}"));
-        let usb_id = std::fs::read_to_string(dir.join("usbid")).unwrap_or_default().trim().to_lowercase();
+        let usb_id = std::fs::read_to_string(dir.join("usbid"))
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
         let mut playback = Vec::new();
         let mut capture = Vec::new();
         if let Ok(rd) = std::fs::read_dir(&dir) {
@@ -133,7 +163,13 @@ pub fn list_usb_cards(root: &Path) -> Vec<CardInfo> {
         }
         playback.sort();
         capture.sort();
-        out.push(CardInfo { index: idx, name, usb_id, playback, capture });
+        out.push(CardInfo {
+            index: idx,
+            name,
+            usb_id,
+            playback,
+            capture,
+        });
     }
     out
 }
@@ -149,16 +185,34 @@ pub fn plan(
     if card.playback.is_empty() {
         return None;
     }
-    let prof = profiles.iter().find(|(id, _)| *id == card.usb_id).map(|(_, p)| p.clone()).unwrap_or_default();
-    let game_dev = prof.game.filter(|d| card.playback.contains(d)).unwrap_or(card.playback[0]);
+    let prof = profiles
+        .iter()
+        .find(|(id, _)| *id == card.usb_id)
+        .map(|(_, p)| p.clone())
+        .unwrap_or_default();
+    let game_dev = prof
+        .game
+        .filter(|d| card.playback.contains(d))
+        .unwrap_or(card.playback[0]);
     let chat_dev = match prof.chat {
         Some(forced) => forced.filter(|d| card.playback.contains(d) && *d != game_dev),
         None => card.playback.iter().copied().find(|d| *d != game_dev),
     };
     let out_for = |d: u32, prefer_stereo: bool| -> Option<Output> {
         let (lo, hi) = probe_out(d)?;
-        let ch = if prefer_stereo && lo <= 2 && hi >= 2 { 2 } else if lo <= 1 && hi >= 1 && !prefer_stereo { 1 } else if lo <= 2 && hi >= 2 { 2 } else { lo };
-        Some(Output { device: d, channels: ch })
+        let ch = if prefer_stereo && lo <= 2 && hi >= 2 {
+            2
+        } else if lo <= 1 && hi >= 1 && !prefer_stereo {
+            1
+        } else if lo <= 2 && hi >= 2 {
+            2
+        } else {
+            lo
+        };
+        Some(Output {
+            device: d,
+            channels: ch,
+        })
     };
     let game = out_for(game_dev, true)?;
     let chat = chat_dev.and_then(|d| out_for(d, false));
@@ -169,7 +223,11 @@ pub fn plan(
     let mic = mic_dev.and_then(probe_in);
     Some(Headset {
         card: card.index,
-        name: if card.name.is_empty() { format!("Carte USB {}", card.index) } else { card.name.clone() },
+        name: if card.name.is_empty() {
+            format!("Carte USB {}", card.index)
+        } else {
+            card.name.clone()
+        },
         usb_id: card.usb_id.clone(),
         game,
         chat,
@@ -181,10 +239,27 @@ pub fn plan(
 /// (48 kHz preferred, otherwise the highest standard rate offered).
 pub fn probe_mic(card: u32, device: u32) -> Option<Input> {
     let caps = alsa::probe(card, device, Direction::Capture).ok()?;
-    let channels = if caps.channels.0 <= 1 { 1 } else { caps.channels.0 };
-    for rate in [SAMPLE_RATE, 44_100, 32_000, 24_000, 22_050, 16_000, 11_025, 8_000] {
+    let channels = if caps.channels.0 <= 1 {
+        1
+    } else {
+        caps.channels.0
+    };
+    for rate in [
+        SAMPLE_RATE,
+        44_100,
+        32_000,
+        24_000,
+        22_050,
+        16_000,
+        11_025,
+        8_000,
+    ] {
         if alsa::supports_rate(card, device, Direction::Capture, channels, rate) {
-            return Some(Input { device, channels, rate });
+            return Some(Input {
+                device,
+                channels,
+                rate,
+            });
         }
     }
     None
@@ -200,7 +275,9 @@ pub fn detect(profiles_text: &str) -> Option<Headset> {
     let profiles = parse_profiles(profiles_text);
     for card in list_usb_cards(Path::new("/proc/asound")) {
         let c = card.index;
-        let h = plan(&card, &profiles, &|d| probe_output(c, d), &|d| probe_mic(c, d));
+        let h = plan(&card, &profiles, &|d| probe_output(c, d), &|d| {
+            probe_mic(c, d)
+        });
         if h.is_some() {
             return h;
         }
@@ -213,24 +290,58 @@ mod tests {
     use super::*;
 
     fn arctis() -> CardInfo {
-        CardInfo { index: 1, name: "SteelSeries Arctis 7".into(), usb_id: "1038:12ad".into(), playback: vec![0, 1], capture: vec![0] }
+        CardInfo {
+            index: 1,
+            name: "SteelSeries Arctis 7".into(),
+            usb_id: "1038:12ad".into(),
+            playback: vec![0, 1],
+            capture: vec![0],
+        }
     }
     fn mic(d: u32) -> Option<Input> {
-        Some(Input { device: d, channels: 1, rate: 48_000 })
+        Some(Input {
+            device: d,
+            channels: 1,
+            rate: 48_000,
+        })
     }
 
     #[test]
     fn two_outputs_guess() {
-        let h = plan(&arctis(), &[], &|d| Some(if d == 0 { (2, 2) } else { (1, 2) }), &mic).unwrap();
-        assert_eq!(h.game, Output { device: 0, channels: 2 });
-        assert_eq!(h.chat, Some(Output { device: 1, channels: 1 }));
+        let h = plan(
+            &arctis(),
+            &[],
+            &|d| Some(if d == 0 { (2, 2) } else { (1, 2) }),
+            &mic,
+        )
+        .unwrap();
+        assert_eq!(
+            h.game,
+            Output {
+                device: 0,
+                channels: 2
+            }
+        );
+        assert_eq!(
+            h.chat,
+            Some(Output {
+                device: 1,
+                channels: 1
+            })
+        );
         assert_eq!(h.mic.as_ref().unwrap().device, 0);
         assert_eq!(h.route_label(), "Game + Chat séparés + micro");
     }
 
     #[test]
     fn single_output_no_mic() {
-        let c = CardInfo { index: 2, name: "Generic".into(), usb_id: "1234:5678".into(), playback: vec![0], capture: vec![] };
+        let c = CardInfo {
+            index: 2,
+            name: "Generic".into(),
+            usb_id: "1234:5678".into(),
+            playback: vec![0],
+            capture: vec![],
+        };
         let h = plan(&c, &[], &|_| Some((2, 2)), &mic).unwrap();
         assert!(h.chat.is_none() && h.mic.is_none());
         assert_eq!(h.route_label(), "Game + Chat mixés, sans micro");
@@ -250,7 +361,10 @@ mod tests {
 
     #[test]
     fn mono_only_game_device() {
-        let c = CardInfo { playback: vec![0], ..arctis() };
+        let c = CardInfo {
+            playback: vec![0],
+            ..arctis()
+        };
         let h = plan(&c, &[], &|_| Some((1, 1)), &mic).unwrap();
         assert_eq!(h.game.channels, 1);
     }

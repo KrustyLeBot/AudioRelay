@@ -38,11 +38,27 @@ pub extern "system" fn Java_com_krustylebot_audiorelay_Native_start(
     }
     let config = Config {
         key: (!password.is_empty()).then(|| auth::derive_key(&password)),
-        name: if name.is_empty() { "audiorelay-android".into() } else { name },
-        port: if port > 0 { port as u16 } else { proto::DEFAULT_PORT },
-        packet_us: if packet_us > 0 { packet_us as u32 } else { 2500 },
+        name: if name.is_empty() {
+            "audiorelay-android".into()
+        } else {
+            name
+        },
+        port: if port > 0 {
+            port as u16
+        } else {
+            proto::DEFAULT_PORT
+        },
+        packet_us: if packet_us > 0 {
+            packet_us as u32
+        } else {
+            2500
+        },
         jitter_min_us: 500,
-        coverage_permille: if (500..=1000).contains(&coverage_permille) { coverage_permille as u32 } else { 990 },
+        coverage_permille: if (500..=1000).contains(&coverage_permille) {
+            coverage_permille as u32
+        } else {
+            990
+        },
     };
     match Engine::start(config) {
         Ok(mut engine) => {
@@ -79,41 +95,69 @@ pub extern "system" fn Java_com_krustylebot_audiorelay_Native_setDevices(
     out_name: JString,
     in_name: JString,
 ) {
-    let d = Devices { out_id, in_id, out_name: string(&mut env, &out_name), in_name: string(&mut env, &in_name) };
+    let d = Devices {
+        out_id,
+        in_id,
+        out_name: string(&mut env, &out_name),
+        in_name: string(&mut env, &in_name),
+    };
     controller::set_devices(d);
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_krustylebot_audiorelay_Native_setNetwork(_env: JNIEnv, _: JClass, link: jint, dbm: jint, quality: jint) {
+pub extern "system" fn Java_com_krustylebot_audiorelay_Native_setNetwork(
+    _env: JNIEnv,
+    _: JClass,
+    link: jint,
+    dbm: jint,
+    quality: jint,
+) {
     if let Some(r) = RUNNING.lock().unwrap().as_ref() {
         let s = &r.engine.shared;
         s.link.store(link as u8, Ordering::Relaxed);
         s.wifi_dbm.store(dbm as i64, Ordering::Relaxed);
-        s.wifi_quality.store(quality.clamp(0, 255) as u8, Ordering::Relaxed);
+        s.wifi_quality
+            .store(quality.clamp(0, 255) as u8, Ordering::Relaxed);
     }
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_krustylebot_audiorelay_Native_log(mut env: JNIEnv, _: JClass, msg: JString) {
+pub extern "system" fn Java_com_krustylebot_audiorelay_Native_log(
+    mut env: JNIEnv,
+    _: JClass,
+    msg: JString,
+) {
     let m = string(&mut env, &msg);
     engine::log(&m);
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_krustylebot_audiorelay_Native_status(env: JNIEnv, _: JClass) -> jstring {
+pub extern "system" fn Java_com_krustylebot_audiorelay_Native_status(
+    env: JNIEnv,
+    _: JClass,
+) -> jstring {
     let text = match RUNNING.lock().unwrap().as_ref() {
         Some(r) => r.engine.status_text(),
         None => {
             let e = LAST_ERROR.lock().unwrap().clone();
-            if e.is_empty() { "Service arrêté.".to_string() } else { e }
+            if e.is_empty() {
+                "Service arrêté.".to_string()
+            } else {
+                e
+            }
         }
     };
-    env.new_string(text).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+    env.new_string(text)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
 }
 
 /// Current latency of the best connected PC in µs (0 = none), or -1 when stopped.
 #[no_mangle]
-pub extern "system" fn Java_com_krustylebot_audiorelay_Native_latencyUs(_env: JNIEnv, _: JClass) -> jint {
+pub extern "system" fn Java_com_krustylebot_audiorelay_Native_latencyUs(
+    _env: JNIEnv,
+    _: JClass,
+) -> jint {
     match RUNNING.lock().unwrap().as_ref() {
         Some(r) => r.engine.shared.latency_us.load(Ordering::Relaxed) as jint,
         None => -1,
@@ -121,7 +165,10 @@ pub extern "system" fn Java_com_krustylebot_audiorelay_Native_latencyUs(_env: JN
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_krustylebot_audiorelay_Native_clients(_env: JNIEnv, _: JClass) -> jint {
+pub extern "system" fn Java_com_krustylebot_audiorelay_Native_clients(
+    _env: JNIEnv,
+    _: JClass,
+) -> jint {
     match RUNNING.lock().unwrap().as_ref() {
         Some(r) => r.engine.shared.clients.load(Ordering::Relaxed) as jint,
         None => 0,
@@ -129,12 +176,24 @@ pub extern "system" fn Java_com_krustylebot_audiorelay_Native_clients(_env: JNIE
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_krustylebot_audiorelay_Native_version(env: JNIEnv, _: JClass) -> jstring {
-    let v = format!("{} (protocole {})", audiorelay_core::version_string(), proto::PROTOCOL_VERSION);
-    env.new_string(v).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+pub extern "system" fn Java_com_krustylebot_audiorelay_Native_version(
+    env: JNIEnv,
+    _: JClass,
+) -> jstring {
+    let v = format!(
+        "{} (protocole {})",
+        audiorelay_core::version_string(),
+        proto::PROTOCOL_VERSION
+    );
+    env.new_string(v)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_krustylebot_audiorelay_Native_build(_env: JNIEnv, _: JClass) -> jint {
+pub extern "system" fn Java_com_krustylebot_audiorelay_Native_build(
+    _env: JNIEnv,
+    _: JClass,
+) -> jint {
     audiorelay_core::BUILD as jint
 }

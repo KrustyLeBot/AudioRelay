@@ -29,7 +29,9 @@ pub fn now_us() -> u64 {
 }
 
 pub fn app_dir() -> std::path::PathBuf {
-    let base = std::env::var_os("APPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let base = std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
     let d = base.join("AudioRelay");
     let _ = std::fs::create_dir_all(&d);
     d
@@ -41,7 +43,12 @@ pub fn init_log(name: &str) {
     let path = app_dir().join(format!("{name}.log"));
     // Keep the previous run's log, start a fresh one.
     let _ = std::fs::rename(&path, app_dir().join(format!("{name}.old.log")));
-    let f = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(path).ok();
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .ok();
     let _ = LOG.set(Mutex::new(f));
 }
 

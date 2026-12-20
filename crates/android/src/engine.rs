@@ -36,7 +36,10 @@ pub fn now_us() -> u64 {
 }
 
 pub fn now_ns() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
@@ -135,7 +138,12 @@ pub fn log(msg: &str) {
         if let Some(s) = g.as_ref() {
             if let Ok(mut l) = s.logs.lock() {
                 let secs = now_us() / 1_000_000;
-                l.push_back(format!("[{:02}:{:02}:{:02}] {msg}", secs / 3600 % 100, secs / 60 % 60, secs % 60));
+                l.push_back(format!(
+                    "[{:02}:{:02}:{:02}] {msg}",
+                    secs / 3600 % 100,
+                    secs / 60 % 60,
+                    secs % 60
+                ));
                 while l.len() > 25 {
                     l.pop_front();
                 }
@@ -207,7 +215,12 @@ pub enum OutputLatency {
 }
 
 impl Renderer {
-    fn new(shared: Arc<Shared>, sock: UdpSocket, queue: spsc::Consumer, events: mpsc::Receiver<NetEvent>) -> Self {
+    fn new(
+        shared: Arc<Shared>,
+        sock: UdpSocket,
+        queue: spsc::Consumer,
+        events: mpsc::Receiver<NetEvent>,
+    ) -> Self {
         let rate = proto::SAMPLE_RATE;
         let fpp = shared.config.frames_per_packet();
         let jmin = shared.config.jitter_min_us;
@@ -217,7 +230,10 @@ impl Renderer {
                 addr: None,
                 session: 0,
                 name: String::with_capacity(64),
-                jb: JitterBuffer::new(JitterConfig { coverage_permille: shared.config.coverage_permille, ..JitterConfig::new(proto::UPSTREAM_CHANNELS, fpp, rate, jmin) }),
+                jb: JitterBuffer::new(JitterConfig {
+                    coverage_permille: shared.config.coverage_permille,
+                    ..JitterConfig::new(proto::UPSTREAM_CHANNELS, fpp, rate, jmin)
+                }),
                 latency: LatencyWindow::new(),
                 one_way: LatencyWindow::new(),
                 packetize: Avg::default(),
@@ -273,7 +289,8 @@ impl Renderer {
     pub fn mic_started(&mut self, rate: u32, channels: usize) {
         self.mic_ch = channels.min(2);
         self.mic_rate = rate.max(8000);
-        self.mic_fpp = (self.mic_rate as usize * self.fpp / proto::SAMPLE_RATE as usize).clamp(8, 1024);
+        self.mic_fpp =
+            (self.mic_rate as usize * self.fpp / proto::SAMPLE_RATE as usize).clamp(8, 1024);
         self.mic_fill = 0;
         self.mic_read = 0;
     }
@@ -285,7 +302,14 @@ impl Renderer {
     /// Produces `frames` interleaved frames of `out_ch` channels. `mic` reads
     /// up to `buf.len() / mic_channels()` frames without blocking and returns
     /// how many it read (negative = overrun/error).
-    pub fn render(&mut self, out: &mut [i16], out_ch: usize, frames: usize, latency: OutputLatency, mic: &mut dyn FnMut(&mut [i16]) -> i64) {
+    pub fn render(
+        &mut self,
+        out: &mut [i16],
+        out_ch: usize,
+        frames: usize,
+        latency: OutputLatency,
+        mic: &mut dyn FnMut(&mut [i16]) -> i64,
+    ) {
         let frames = frames.min(MAX_FRAMES);
         let rate = proto::SAMPLE_RATE;
         let now = now_us();
@@ -294,7 +318,12 @@ impl Renderer {
         // 1. Client table changes.
         while let Ok(e) = self.events.try_recv() {
             match e {
-                NetEvent::ClientUp { slot, addr, session, name } => {
+                NetEvent::ClientUp {
+                    slot,
+                    addr,
+                    session,
+                    name,
+                } => {
                     let s = &mut self.sources[slot];
                     s.active = true;
                     s.addr = Some(addr);
@@ -317,20 +346,36 @@ impl Renderer {
         let fpp = self.fpp;
         let sources = &mut self.sources;
         self.queue.drain(|d| {
-            let Ok((_, mut r)) = proto::read_header(&d.data[..d.len]) else { return };
-            let Ok((h, payload)) = proto::read_audio(&mut r) else { return };
+            let Ok((_, mut r)) = proto::read_header(&d.data[..d.len]) else {
+                return;
+            };
+            let Ok((h, payload)) = proto::read_audio(&mut r) else {
+                return;
+            };
             let i = d.tag as usize;
             let s = &mut sources[i];
-            if !s.active || h.channels as usize != proto::UPSTREAM_CHANNELS || h.frames as usize != fpp {
+            if !s.active
+                || h.channels as usize != proto::UPSTREAM_CHANNELS
+                || h.frames as usize != fpp
+            {
                 return;
             }
             let c = &shared.net.clients[i];
             if c.offset_valid.load(Ordering::Relaxed) {
                 let off = c.offset_us.load(Ordering::Relaxed);
-                let one_way = (d.arrival as i64 - off) - (h.capture_ts as i64 + h.send_offset_us as i64);
+                let one_way =
+                    (d.arrival as i64 - off) - (h.capture_ts as i64 + h.send_offset_us as i64);
                 s.one_way.add(one_way.max(0) as u32);
             }
-            s.jb.insert(h.seq, PacketMeta { capture_ts: h.capture_ts, send_offset_us: h.send_offset_us, arrival: d.arrival }, payload);
+            s.jb.insert(
+                h.seq,
+                PacketMeta {
+                    capture_ts: h.capture_ts,
+                    send_offset_us: h.send_offset_us,
+                    arrival: d.arrival,
+                },
+                payload,
+            );
         });
 
         // 3. When will the first frame of this period be heard?
@@ -339,7 +384,8 @@ impl Renderer {
             OutputLatency::Stream => {
                 let a = shared.out_anchor_ns.load(Ordering::Relaxed);
                 if a != NO_ANCHOR {
-                    let present_ns = a as i128 + self.written as i128 * 1_000_000_000 / self.out_rate as i128;
+                    let present_ns =
+                        a as i128 + self.written as i128 * 1_000_000_000 / self.out_rate as i128;
                     (present_ns / 1000) as i64 - now as i64
                 } else {
                     shared.out_fallback_us.load(Ordering::Relaxed) as i64
@@ -377,13 +423,16 @@ impl Renderer {
                     // due is not waiting either.
                     let ahead = m.send_offset_us as i64 - frame_us;
                     s.packetize.add(ahead.max(0));
-                    s.network.add((m.arrival as i64 - off) - (m.capture_ts as i64 + m.send_offset_us as i64));
+                    s.network.add(
+                        (m.arrival as i64 - off) - (m.capture_ts as i64 + m.send_offset_us as i64),
+                    );
                     s.jbuf.add(now as i64 - m.arrival as i64 + ahead.min(0));
                     s.output.add(out_us);
                 }
             }
         }
-        self.limiter.process(&self.acc[..frames * 2], &mut self.mix[..frames * 2], 2);
+        self.limiter
+            .process(&self.acc[..frames * 2], &mut self.mix[..frames * 2], 2);
         to_device(&self.mix[..frames * 2], out_ch, &mut out[..frames * out_ch]);
         self.written += frames as u64;
 
@@ -417,7 +466,11 @@ impl Renderer {
                 self.mic_first = self.mic_read;
             }
             for f in 0..n {
-                let v = if mch == 1 { self.mic_raw[f] as i32 } else { (self.mic_raw[2 * f] as i32 + self.mic_raw[2 * f + 1] as i32) / 2 };
+                let v = if mch == 1 {
+                    self.mic_raw[f] as i32
+                } else {
+                    (self.mic_raw[2 * f] as i32 + self.mic_raw[2 * f + 1] as i32) / 2
+                };
                 self.mic_pkt[self.mic_fill + f] = v as i16;
             }
             self.mic_fill += n;
@@ -426,7 +479,9 @@ impl Renderer {
                 let now = now_us();
                 let a = shared.in_anchor_ns.load(Ordering::Relaxed);
                 let capture_ts = if a != NO_ANCHOR {
-                    ((a as i128 + self.mic_first as i128 * 1_000_000_000 / self.mic_rate as i128) / 1000).clamp(0, now as i128) as u64
+                    ((a as i128 + self.mic_first as i128 * 1_000_000_000 / self.mic_rate as i128)
+                        / 1000)
+                        .clamp(0, now as i128) as u64
                 } else {
                     now.saturating_sub(self.mic_fill as u64 * 1_000_000 / self.mic_rate as u64)
                 };
@@ -442,7 +497,13 @@ impl Renderer {
                 self.mic_seq = self.mic_seq.wrapping_add(1);
                 for s in self.sources.iter().filter(|s| s.active) {
                     if let Some(addr) = s.addr {
-                        let n = proto::write_audio(&mut self.out, Kind::Mic, s.session, &h, &self.mic_pkt[..self.mic_fill]);
+                        let n = proto::write_audio(
+                            &mut self.out,
+                            Kind::Mic,
+                            s.session,
+                            &h,
+                            &self.mic_pkt[..self.mic_fill],
+                        );
                         let _ = self.sock.send_to(&self.out[..n], addr);
                     }
                 }
@@ -476,12 +537,16 @@ impl Renderer {
             st.jitter_buffer_us = s.jbuf.get();
             st.alsa_buffer_us = s.output.get();
             st.jitter_us = s.one_way.percentile(99).saturating_sub(s.one_way.min());
-            st.target_margin_us = (s.jb.margin_frames().max(0) as u64 * 1_000_000 / rate as u64) as u32;
+            st.target_margin_us =
+                (s.jb.margin_frames().max(0) as u64 * 1_000_000 / rate as u64) as u32;
             st.packets_received = s.jb.counters.received;
             st.packets_lost = s.jb.counters.lost;
             st.packets_late = s.jb.counters.late;
             st.alsa_underruns = shared.underruns.load(Ordering::Relaxed);
-            st.mic_overruns = shared.mic_overruns.load(Ordering::Relaxed).wrapping_sub(s.mic_overruns_seen);
+            st.mic_overruns = shared
+                .mic_overruns
+                .load(Ordering::Relaxed)
+                .wrapping_sub(s.mic_overruns_seen);
             st.cpu_permille = shared.cpu_permille.load(Ordering::Relaxed);
             st.link = shared.link.load(Ordering::Relaxed);
             st.wifi_dbm = shared.wifi_dbm.load(Ordering::Relaxed) as i16;
@@ -611,18 +676,34 @@ impl Engine {
         {
             let sock = sock.try_clone()?;
             let sh = shared.clone();
-            let ns = NetSettings { key: config.key, name: config.name.clone(), frames_per_packet: config.frames_per_packet() as u16 };
-            threads.push(std::thread::Builder::new().name("ar-net".into()).spawn(move || {
-                raise_priority();
-                server::net_thread(sock, ns, &sh.net, prod, tx, now_us, log)
-            })?);
+            let ns = NetSettings {
+                key: config.key,
+                name: config.name.clone(),
+                frames_per_packet: config.frames_per_packet() as u16,
+            };
+            threads.push(
+                std::thread::Builder::new()
+                    .name("ar-net".into())
+                    .spawn(move || {
+                        raise_priority();
+                        server::net_thread(sock, ns, &sh.net, prod, tx, now_us, log)
+                    })?,
+            );
         }
         {
             let sh = shared.clone();
-            threads.push(std::thread::Builder::new().name("ar-beacon".into()).spawn(move || beacon_loop(sh))?);
+            threads.push(
+                std::thread::Builder::new()
+                    .name("ar-beacon".into())
+                    .spawn(move || beacon_loop(sh))?,
+            );
         }
         let renderer = Renderer::new(shared.clone(), sock, cons, rx);
-        Ok(Engine { shared, renderer: Some(Box::new(renderer)), threads })
+        Ok(Engine {
+            shared,
+            renderer: Some(Box::new(renderer)),
+            threads,
+        })
     }
 
     /// Stops the worker threads. The audio streams must be closed first.
@@ -644,8 +725,20 @@ fn set_socket_options(sock: &UdpSocket) {
     let tos: libc::c_int = proto::DSCP_EF_TOS as libc::c_int;
     let prio: libc::c_int = 6;
     unsafe {
-        libc::setsockopt(sock.as_raw_fd(), libc::IPPROTO_IP, libc::IP_TOS, &tos as *const _ as *const libc::c_void, 4);
-        libc::setsockopt(sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PRIORITY, &prio as *const _ as *const libc::c_void, 4);
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_TOS,
+            &tos as *const _ as *const libc::c_void,
+            4,
+        );
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PRIORITY,
+            &prio as *const _ as *const libc::c_void,
+            4,
+        );
     }
 }
 
@@ -657,7 +750,9 @@ pub fn raise_priority() {
 }
 
 fn beacon_loop(shared: Arc<Shared>) {
-    let Ok(sock) = UdpSocket::bind(("0.0.0.0", 0)) else { return };
+    let Ok(sock) = UdpSocket::bind(("0.0.0.0", 0)) else {
+        return;
+    };
     sock.set_broadcast(true).ok();
     let mut buf = [0u8; 300];
     let n = proto::write_beacon(&mut buf, shared.config.port, &shared.config.name);
@@ -685,11 +780,16 @@ struct ProcessCpu {
 
 impl ProcessCpu {
     fn sample(&mut self) -> u16 {
-        let Ok(s) = std::fs::read_to_string("/proc/self/stat") else { return 0 };
-        let Some(rest) = s.rfind(')').map(|i| &s[i + 2..]) else { return 0 };
+        let Ok(s) = std::fs::read_to_string("/proc/self/stat") else {
+            return 0;
+        };
+        let Some(rest) = s.rfind(')').map(|i| &s[i + 2..]) else {
+            return 0;
+        };
         let f: Vec<&str> = rest.split_whitespace().collect();
         // Fields after the command: state is index 0, utime 11, stime 12.
-        let ticks = f.get(11).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) + f.get(12).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let ticks = f.get(11).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)
+            + f.get(12).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
         let now = now_ns();
         let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
         let r = if self.last_ns > 0 && now > self.last_ns {
@@ -708,9 +808,23 @@ pub fn status_text(shared: &Shared) -> String {
     let mut s = String::new();
     let lat = shared.latency_us.load(Ordering::Relaxed);
     let n = shared.clients.load(Ordering::Relaxed);
-    s.push_str(&format!("AudioRelay {} (protocole {})\n", audiorelay_core::version_string(), proto::PROTOCOL_VERSION));
-    s.push_str(&format!("Nom réseau : {} (UDP {})\n", shared.config.name, shared.config.port));
-    s.push_str(&format!("Mot de passe : {}\n", if shared.config.key.is_some() { "configuré" } else { "AUCUN" }));
+    s.push_str(&format!(
+        "AudioRelay {} (protocole {})\n",
+        audiorelay_core::version_string(),
+        proto::PROTOCOL_VERSION
+    ));
+    s.push_str(&format!(
+        "Nom réseau : {} (UDP {})\n",
+        shared.config.name, shared.config.port
+    ));
+    s.push_str(&format!(
+        "Mot de passe : {}\n",
+        if shared.config.key.is_some() {
+            "configuré"
+        } else {
+            "AUCUN"
+        }
+    ));
     if let Ok(i) = shared.streams.lock() {
         if i.output.is_empty() {
             s.push_str("Sortie : aucune\n");
@@ -729,18 +843,29 @@ pub fn status_text(shared: &Shared) -> String {
     let a = shared.out_anchor_ns.load(Ordering::Relaxed) != NO_ANCHOR;
     s.push_str(&format!(
         "Mesure Android/USB : {}\n",
-        if a { "horodatage AAudio (réel)" } else { "estimation (pas d'horodatage AAudio)" }
+        if a {
+            "horodatage AAudio (réel)"
+        } else {
+            "estimation (pas d'horodatage AAudio)"
+        }
     ));
     s.push_str(&format!(
         "Coupures sortie : {}   débordements micro : {}\n",
         shared.underruns.load(Ordering::Relaxed),
         shared.mic_overruns.load(Ordering::Relaxed)
     ));
-    s.push_str(&format!("CPU de l'app : {:.1} %\n", shared.cpu_permille.load(Ordering::Relaxed) as f64 / 10.0));
+    s.push_str(&format!(
+        "CPU de l'app : {:.1} %\n",
+        shared.cpu_permille.load(Ordering::Relaxed) as f64 / 10.0
+    ));
     let link = match shared.link.load(Ordering::Relaxed) {
         proto::LINK_WIFI => {
             let d = shared.wifi_dbm.load(Ordering::Relaxed);
-            if d != 0 { format!("Wi-Fi, signal {d} dBm") } else { "Wi-Fi".into() }
+            if d != 0 {
+                format!("Wi-Fi, signal {d} dBm")
+            } else {
+                "Wi-Fi".into()
+            }
         }
         proto::LINK_ETHERNET => "Ethernet".into(),
         _ => "inconnu".into(),
