@@ -28,6 +28,7 @@ pub extern "system" fn Java_com_krustylebot_audiorelay_Native_start(
     name: JString,
     port: jint,
     packet_us: jint,
+    coverage_permille: jint,
 ) -> jboolean {
     let password = string(&mut env, &password);
     let name = string(&mut env, &name);
@@ -41,6 +42,7 @@ pub extern "system" fn Java_com_krustylebot_audiorelay_Native_start(
         port: if port > 0 { port as u16 } else { proto::DEFAULT_PORT },
         packet_us: if packet_us > 0 { packet_us as u32 } else { 2500 },
         jitter_min_us: 1000,
+        coverage_permille: if (500..=1000).contains(&coverage_permille) { coverage_permille as u32 } else { 990 },
     };
     match Engine::start(config) {
         Ok(mut engine) => {

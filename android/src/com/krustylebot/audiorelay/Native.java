@@ -9,7 +9,7 @@ final class Native {
     private Native() {}
 
     /** Starts the network and audio engine. Empty password = PCs are refused. */
-    static native boolean start(String password, String name, int port, int packetUs);
+    static native boolean start(String password, String name, int port, int packetUs, int coveragePermille);
 
     static native void stop();
 

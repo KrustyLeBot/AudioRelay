@@ -49,6 +49,8 @@ pub struct Config {
     /// Upstream packet duration (1000–5000 µs).
     pub packet_us: u32,
     pub jitter_min_us: u32,
+    /// Share of packets the jitter margin covers (per mille, 990 = p99).
+    pub coverage_permille: u32,
 }
 
 impl Config {
@@ -159,6 +161,8 @@ struct Source {
     output: Avg,
     mic_overruns_seen: u32,
     last_stats: proto::Stats,
+    /// Largest delay excess of the last report window (µs).
+    last_max_excess: u32,
 }
 
 pub struct Renderer {
@@ -213,7 +217,7 @@ impl Renderer {
                 addr: None,
                 session: 0,
                 name: String::with_capacity(64),
-                jb: JitterBuffer::new(JitterConfig::new(proto::UPSTREAM_CHANNELS, fpp, rate, jmin)),
+                jb: JitterBuffer::new(JitterConfig { coverage_permille: shared.config.coverage_permille, ..JitterConfig::new(proto::UPSTREAM_CHANNELS, fpp, rate, jmin) }),
                 latency: LatencyWindow::new(),
                 one_way: LatencyWindow::new(),
                 packetize: Avg::default(),
@@ -222,6 +226,7 @@ impl Renderer {
                 output: Avg::default(),
                 mic_overruns_seen: 0,
                 last_stats: proto::Stats::default(),
+                last_max_excess: 0,
             })
             .collect();
         Renderer {
@@ -495,6 +500,8 @@ impl Renderer {
                 let _ = self.sock.send_to(&self.out[..n], a);
             }
             s.last_stats.clone_from(st);
+            s.last_max_excess = s.jb.counters.max_excess_us;
+            s.jb.counters.max_excess_us = 0;
             s.latency.clear();
             s.one_way.clear();
             s.packetize.clear();
@@ -506,7 +513,13 @@ impl Renderer {
         if let Ok(mut t) = shared.snapshot.try_lock() {
             t.clients.clear();
             for s in self.sources.iter().filter(|s| s.active) {
-                t.clients.push(format_client(&s.name, s.addr, &s.last_stats));
+                let mut c = format_client(&s.name, s.addr, &s.last_stats);
+                c.push_str(&format!(
+                    "\n  Pics réseau (> 15 ms) : {} depuis la connexion, pire retard des 0,5 s : {} ms",
+                    s.jb.counters.spikes,
+                    ms(s.last_max_excess)
+                ));
+                t.clients.push(c);
             }
         }
     }

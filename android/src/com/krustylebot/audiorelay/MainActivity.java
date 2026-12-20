@@ -128,6 +128,15 @@ public class MainActivity extends Activity {
         });
         root.addView(screen);
 
+        CheckBox low = new CheckBox(this);
+        low.setText("Latence minimale (petites coupures possibles pendant les pics Wi-Fi)");
+        low.setChecked(p.getBoolean(Prefs.LOW_LATENCY, false));
+        low.setOnCheckedChangeListener((b, on) -> {
+            Prefs.get(this).edit().putBoolean(Prefs.LOW_LATENCY, on).apply();
+            restartIfRunning();
+        });
+        root.addView(low);
+
         Button battery = new Button(this);
         battery.setText("Ne pas limiter en arrière-plan (batterie)");
         battery.setOnClickListener(v -> askBatteryExemption());
@@ -282,6 +291,9 @@ public class MainActivity extends Activity {
             sb.append(" [").append(c.outIndex + 1).append('/').append(c.outCount).append(']');
         }
         sb.append("\nMicro : ").append(c.inId > 0 ? c.inName : (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED ? "aucun micro USB" : "autorisation refusée"));
+        if (!RelayService.band.isEmpty()) {
+            sb.append("\nRéseau : ").append(RelayService.band);
+        }
         for (String d : RelayService.describeUsb(this)) {
             sb.append("\n  · USB ").append(d);
         }

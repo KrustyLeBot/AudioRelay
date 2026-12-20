@@ -50,6 +50,9 @@ public class RelayService extends Service {
     private AudioManager audio;
     private String lastText = "";
     private String lastDevices = "";
+    private String lastBand = "";
+    /** Wi-Fi band and channel, for the screen. */
+    static volatile String band = "";
 
     private final AudioDeviceCallback deviceCallback = new AudioDeviceCallback() {
         @Override
@@ -106,7 +109,8 @@ public class RelayService extends Service {
         audio.registerAudioDeviceCallback(deviceCallback, handler);
         applyDevices();
         String name = p.getString(Prefs.NAME, Prefs.DEFAULT_NAME);
-        if (!Native.start(p.getString(Prefs.PASSWORD, ""), name, PORT, p.getInt(Prefs.PACKET_US, 2500))) {
+        int coverage = p.getBoolean(Prefs.LOW_LATENCY, false) ? 950 : 990;
+        if (!Native.start(p.getString(Prefs.PASSWORD, ""), name, PORT, p.getInt(Prefs.PACKET_US, 2500), coverage)) {
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -211,6 +215,16 @@ public class RelayService extends Service {
             if (info != null && info.getRssi() > -127 && info.getRssi() < 0) {
                 dbm = info.getRssi();
                 quality = Math.max(0, Math.min(100, 2 * (dbm + 100)));
+            }
+            if (info != null && info.getFrequency() > 0) {
+                int f = info.getFrequency();
+                String b = f < 3000 ? "2,4 GHz" : f < 5925 ? "5 GHz" : "6 GHz";
+                String text = "Wi-Fi " + b + " (" + f + " MHz, " + info.getLinkSpeed() + " Mb/s)";
+                band = text;
+                if (!b.equals(lastBand)) {
+                    lastBand = b;
+                    Native.log(text + (f < 3000 ? " : même bande que le dongle du casque, passez en 5 GHz si possible" : ""));
+                }
             }
         }
         Native.setNetwork(link, dbm, quality);

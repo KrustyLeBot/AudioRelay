@@ -41,6 +41,9 @@ pub struct JitterConfig {
     pub min_margin_frames: u32,
     /// Highest safety margin, in frames.
     pub max_margin_frames: u32,
+    /// Share of packets the margin covers, in per mille (990 = p99). Lower
+    /// values give less latency and accept a short gap on rare spikes.
+    pub coverage_permille: u32,
 }
 
 impl JitterConfig {
@@ -53,6 +56,7 @@ impl JitterConfig {
             slots: (sample_rate as usize / 4 / frames_per_packet).clamp(16, 256),
             min_margin_frames: us(min_margin_us),
             max_margin_frames: us(40_000),
+            coverage_permille: 990,
         }
     }
 }
@@ -86,7 +90,14 @@ pub struct Counters {
     pub dropped_frames: u32,
     pub inserted_frames: u32,
     pub resets: u32,
+    /// Network spikes: packets more than 15 ms later than the best case
+    /// (counted once per spike).
+    pub spikes: u32,
+    /// Largest delay excess seen since the last `take_max_excess` (µs).
+    pub max_excess_us: u32,
 }
+
+const SPIKE_US: i64 = 15_000;
 
 pub struct JitterBuffer {
     cfg: JitterConfig,
@@ -115,6 +126,7 @@ pub struct JitterBuffer {
     quiet_frames: i64,
     /// Extra margin after underruns (frames).
     guard: i64,
+    in_spike: bool,
     /// Network delay statistics, in two rotating 5 s segments.
     seg_start: Option<u64>,
     delay_min: [i64; 2],
@@ -171,6 +183,7 @@ impl JitterBuffer {
             window_bad: false,
             quiet_frames: 0,
             guard: 0,
+            in_spike: false,
             seg_start: None,
             delay_min: [i64::MAX; 2],
             hist: [[0; HIST_BINS]; 2],
@@ -316,6 +329,15 @@ impl JitterBuffer {
         self.delay_min[0] = self.delay_min[0].min(d);
         let base = self.delay_min[0].min(self.delay_min[1]);
         let excess = (d - base).max(0);
+        if excess > SPIKE_US {
+            if !self.in_spike {
+                self.in_spike = true;
+                self.counters.spikes += 1;
+            }
+        } else {
+            self.in_spike = false;
+        }
+        self.counters.max_excess_us = self.counters.max_excess_us.max(excess.min(u32::MAX as i64) as u32);
         let bin = ((excess / HIST_BIN_US) as usize).min(HIST_BINS - 1);
         self.hist[0][bin] = self.hist[0][bin].saturating_add(1);
         excess
@@ -327,7 +349,7 @@ impl JitterBuffer {
         if total < 100 {
             return 0;
         }
-        let allowed = total / 100;
+        let allowed = total * (1000 - self.cfg.coverage_permille.min(1000)) / 1000;
         let mut above = 0u32;
         for b in (0..HIST_BINS).rev() {
             above += self.hist[0][b] as u32 + self.hist[1][b] as u32;

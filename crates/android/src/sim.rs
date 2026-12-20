@@ -21,6 +21,7 @@ fn main() {
         port,
         packet_us: 2500,
         jitter_min_us: 1000,
+        coverage_permille: 990,
     };
     let mut engine = match Engine::start(config) {
         Ok(e) => e,
