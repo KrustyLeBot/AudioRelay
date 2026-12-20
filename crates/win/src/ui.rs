@@ -455,8 +455,15 @@ fn on_command(hwnd: HWND, id: usize) {
         }
         ID_UPDATE => {
             let h = hwnd.0 as usize;
+            // Reopen the statistics window at the same place after the update.
+            let reopen = with_ctx(|c| unsafe {
+                let mut r = RECT::default();
+                (IsWindowVisible(c.status_hwnd).as_bool() && GetWindowRect(c.status_hwnd, &mut r).is_ok()).then_some(r)
+            })
+            .flatten()
+            .map(|r| format!("{},{},{},{}", r.left, r.top, r.right - r.left, r.bottom - r.top));
             std::thread::spawn(move || {
-                let msg = app::check_update();
+                let msg = app::check_update(reopen);
                 with_update_result(msg);
                 unsafe {
                     let _ = PostMessageW(Some(HWND(h as *mut _)), WM_UPDATE_DONE, WPARAM(0), LPARAM(0));
@@ -502,7 +509,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_UPDATE_DONE => {
             let m = UPDATE_RESULT.lock().unwrap().take().unwrap_or_default();
             if m.is_empty() {
-                // New version started: quit.
+                // New version started: close everything and quit.
+                with_ctx(|c| {
+                    let _ = DestroyWindow(c.status_hwnd);
+                });
                 let _ = DestroyWindow(hwnd);
             } else {
                 message_box(&m, false);
@@ -677,6 +687,8 @@ fn prompt_password(wrong: bool) {
 // Statistics window.
 
 const ID_COPY: usize = 1001;
+const ID_UPDATE_BTN: usize = 1002;
+static STATUS_UPDATE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 const COPY_BAR: i32 = 36;
 static STATUS_COPY: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
@@ -733,6 +745,10 @@ unsafe extern "system" fn status_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             if copy != 0 {
                 let _ = MoveWindow(HWND(copy as *mut _), 6, 4, 260, COPY_BAR - 8, true);
             }
+            let upd = STATUS_UPDATE.load(Ordering::Relaxed);
+            if upd != 0 {
+                let _ = MoveWindow(HWND(upd as *mut _), 272, 4, 260, COPY_BAR - 8, true);
+            }
             let edit = STATUS_EDIT.load(Ordering::Relaxed);
             if edit != 0 {
                 let _ = MoveWindow(HWND(edit as *mut _), 0, COPY_BAR, w, (h - COPY_BAR).max(0), true);
@@ -741,6 +757,12 @@ unsafe extern "system" fn status_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_COMMAND if (wp.0 & 0xFFFF) == ID_COPY => {
             copy_report(hwnd);
+            LRESULT(0)
+        }
+        WM_COMMAND if (wp.0 & 0xFFFF) == ID_UPDATE_BTN => {
+            if let Some(tray) = with_ctx(|c| c.hwnd) {
+                on_command(tray, ID_UPDATE);
+            }
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -759,7 +781,7 @@ fn register_class(name: PCWSTR, proc_: WNDPROC, hinst: HINSTANCE) {
             lpszClassName: name,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as isize as *mut _),
-            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            hIcon: LoadIconW(Some(hinst), PCWSTR(1 as *const u16)).or_else(|_| LoadIconW(None, IDI_APPLICATION)).unwrap_or_default(),
             ..Default::default()
         };
         RegisterClassW(&wc);
@@ -828,6 +850,23 @@ pub fn run(app: Arc<App>) {
         .unwrap_or_default();
         SendMessageW(copy_btn, WM_SETFONT, Some(WPARAM(ui_font.0 as usize)), Some(LPARAM(1)));
         STATUS_COPY.store(copy_btn.0 as isize, Ordering::Relaxed);
+        let upd_btn = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("BUTTON"),
+            w!("Mettre à jour"),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            272,
+            4,
+            260,
+            COPY_BAR - 8,
+            Some(status_hwnd),
+            Some(HMENU(ID_UPDATE_BTN as isize as *mut _)),
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default();
+        SendMessageW(upd_btn, WM_SETFONT, Some(WPARAM(ui_font.0 as usize)), Some(LPARAM(1)));
+        STATUS_UPDATE.store(upd_btn.0 as isize, Ordering::Relaxed);
 
         let icons = [make_icon(IconColor::Green), make_icon(IconColor::Orange), make_icon(IconColor::Red), make_icon(IconColor::Grey)];
         let mut nid = NOTIFYICONDATAW {
@@ -864,6 +903,15 @@ pub fn run(app: Arc<App>) {
             })
         });
         let _ = SetTimer(Some(hwnd), TIMER_ID, 500, None);
+        // After an update: the statistics window was open, reopen it there.
+        let args: Vec<String> = std::env::args().collect();
+        if let Some(i) = args.iter().position(|a| a == "--show-stats") {
+            let v: Vec<i32> = args.get(i + 1).map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
+            if v.len() == 4 {
+                let _ = SetWindowPos(status_hwnd, None, v[0], v[1], v[2], v[3], SWP_NOZORDER);
+            }
+            show_status();
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

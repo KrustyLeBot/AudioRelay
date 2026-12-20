@@ -143,9 +143,27 @@ public class MainActivity extends Activity {
         root.addView(battery);
 
         Button update = new Button(this);
-        update.setText("Télécharger la dernière version");
-        update.setOnClickListener(v -> startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(RELEASE_URL))));
+        update.setText("Mettre à jour (build " + Updater.installedBuild(this) + ")");
+        update.setOnClickListener(v -> {
+            if (!Updater.canInstall(this)) {
+                Toast.makeText(this, "Autorisez « Installer des applis inconnues » pour AudioRelay, puis revenez", Toast.LENGTH_LONG).show();
+                Updater.openInstallPermission(this);
+                return;
+            }
+            update.setEnabled(false);
+            Updater.run(this, (text, busy) -> {
+                update.setText(text);
+                update.setEnabled(!busy);
+            });
+        });
         root.addView(update);
+        // Tell when a newer build exists.
+        new Thread(() -> {
+            int latest = Updater.latestBuild();
+            if (latest > Updater.installedBuild(this)) {
+                runOnUiThread(() -> update.setText("Mettre à jour : build " + latest + " disponible"));
+            }
+        }, "update-check").start();
 
         Button copy = new Button(this);
         copy.setText("Copier (stats + journal)");

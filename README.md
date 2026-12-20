@@ -147,6 +147,8 @@ One exe, no installer.
   *Mot de passe du récepteur…*, help for the Windows/Discord settings,
   *Régler Windows automatiquement*,
   *Rechercher une mise à jour*, log, *Quitter*.
+- The statistics window has *Copier (stats + journal)* and *Mettre à jour*;
+  after an update the new version reopens that window where it was.
 - Files: `%APPDATA%\AudioRelay\config.ini` (settings; `server = <ip>` forces an
   address if discovery is blocked) and `audiorelay.log`.
 - If the Pi is unreachable, the virtual outputs still accept audio (it is
@@ -235,6 +237,9 @@ to a Pi (same protocol, same password prompt, same statistics window).
   two USB outputs, *Changer de sortie USB* switches between them.
 - Without a USB headset the app plays on the phone's default output (handy to
   test the network part) and sends no microphone.
+- *Mettre à jour* installs the latest release from inside the app: the APK is
+  streamed straight into an Android install session (no file left behind);
+  Android asks once for "install unknown apps", then for each install.
 
 ### Can the Android audio delay be measured?
 

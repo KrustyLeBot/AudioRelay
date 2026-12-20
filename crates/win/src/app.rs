@@ -276,7 +276,8 @@ pub fn main() {
 
 /// Checks GitHub for a newer build; downloads and restarts into it.
 /// Returns a message for the user.
-pub fn check_update() -> String {
+/// `reopen`: position of the statistics window to open again ("x,y,w,h").
+pub fn check_update(reopen: Option<String>) -> String {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
     const NO_WINDOW: u32 = 0x0800_0000;
@@ -318,6 +319,11 @@ pub fn check_update() -> String {
     if std::fs::rename(&exe, &old).is_err() || std::fs::rename(&new, &exe).is_err() {
         return "Impossible de remplacer l'exe (dossier protégé ?). Remplacez-le à la main.".into();
     }
-    let _ = Command::new(&exe).arg("--after-update").spawn();
+    let mut cmd = Command::new(&exe);
+    cmd.arg("--after-update");
+    if let Some(r) = reopen {
+        cmd.arg("--show-stats").arg(r);
+    }
+    let _ = cmd.spawn();
     String::new()
 }
