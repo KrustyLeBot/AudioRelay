@@ -576,8 +576,11 @@ fn first_run_checks() {
         }
         if m.vbcable {
             if ask_yes_no(
-                "Pas de micro virtuel : installez VB-CABLE (gratuit), ou passez Virtual Audio Cable à 3 lignes.\n\n\
-                 Ouvrir la page de VB-CABLE ?",
+                "Pas de micro virtuel : Virtual Audio Cable n'a qu'une ligne.\n\n\
+                 Ouvrez « Virtual Audio Cable Control Panel » (menu Démarrer, en administrateur), \
+                 mettez Cables = 3, cliquez Set. AudioRelay se règle tout seul ensuite \
+                 (ligne 1 Game, 2 Chat, 3 micro). Ça marche aussi avec la version d'essai.\n\n\
+                 Sinon : installer VB-CABLE (gratuit) pour le micro. Ouvrir sa page ?",
             ) {
                 open_url(app::VB_CABLE_URL);
             }

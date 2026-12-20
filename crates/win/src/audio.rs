@@ -964,7 +964,7 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer, mut local: spsc::C
         let lay = devices::layout();
         let source = lay.as_ref().and_then(|l| l.mic_source.clone());
         let Some(sink) = lay.and_then(|l| l.mic_sink) else {
-            sh.status.lock().unwrap().mic_error = Some("Pas de micro virtuel : VB-CABLE ou une 3e ligne Virtual Audio Cable (voir le README)".into());
+            sh.status.lock().unwrap().mic_error = Some("Pas de micro virtuel : panneau Virtual Audio Cable → Cables = 3 → Set".into());
             // Keep the queue empty meanwhile.
             queue.drain(|_| {});
             local.drain(|_| {});

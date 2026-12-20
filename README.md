@@ -477,11 +477,13 @@ AudioRelay finds them and sets Windows by itself.
      after 30 minutes; the paid licence removes it. To switch later:
      uninstall the trial, install the full version, restart, then
      AudioRelay → **Reconfigurer** (it also re-detects by itself).
-   - **1 line** (default): Game and Discord share it (the headset's ChatMix
-     dial has no effect). **3 lines** (VAC Control Panel → *Cables* = 3 →
-     *Set*): Game, Chat and microphone each get their own.
-2. **VB-CABLE** (free, only needed with 1 or 2 VAC lines: it carries the
-   microphone): <https://vb-audio.com/Cable/> → *VB-CABLE Driver Pack* →
+   - Set **3 lines**: start menu → *Virtual Audio Cable Control Panel*
+     (as administrator) → *Cables* = **3** → *Set*. Line 1 = Game, 2 = Chat,
+     3 = microphone; AudioRelay picks them by itself. This works with the
+     trial too. With 2 lines Chat is mixed into Game; with 1 line there is
+     no virtual microphone unless VB-CABLE is installed.
+2. **VB-CABLE** (free, optional: only to carry the microphone with 1 VAC
+   line): <https://vb-audio.com/Cable/> → *VB-CABLE Driver Pack* →
    extract → right-click **VBCABLE_Setup_x64.exe** → **Run as
    administrator** → **Install Driver** → restart. Leave its *Latency* at
    the default.
