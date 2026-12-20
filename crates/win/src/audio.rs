@@ -1044,51 +1044,44 @@ unsafe fn capture_keepalive(id: &str) -> Option<IAudioClient> {
 unsafe fn open_mic_out(id: &str, source: Option<&devices::Endpoint>, rate: u32) -> windows::core::Result<MicOut> {
     let dev = devices::device_by_id(id)?;
     let cap_keep = source.and_then(|e| capture_keepalive(&e.id));
-    // Low latency first: IAudioClient3 in the mix format, at the smallest
-    // period of at least 3 ms. Below that the buffer Windows gives (about two
-    // periods) is shorter than a cable's transfer interval (3 ms on VAC) and
-    // the microphone crackles.
-    if let Ok(c3) = dev.Activate::<IAudioClient3>(CLSCTX_ALL, None) {
-        if let Ok(mix) = c3.GetMixFormat() {
-            let f = describe(mix);
-            let (mut def, mut fund, mut min, mut max) = (0u32, 0u32, 0u32, 0u32);
-            let got = c3.GetSharedModeEnginePeriod(mix, &mut def, &mut fund, &mut min, &mut max).is_ok() && min > 0;
-            let want = rate * 3 / 1000;
-            let fund = fund.max(1);
-            let period = if min >= want { min } else { (min + (want - min).div_ceil(fund) * fund).min(max.max(min)) };
-            let ok = f.rate == rate
-                && got
-                && period < def
-                && c3.InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, period, mix, None).is_ok();
-            let min = period;
-            CoTaskMemFree(Some(mix as *const _));
-            if ok {
-                use windows::core::Interface;
-                let client: IAudioClient = c3.cast()?;
-                let event = Event::new()?;
-                client.SetEventHandle(event.0)?;
-                let render: IAudioRenderClient = client.GetService()?;
-                let buffer_frames = client.GetBufferSize()?;
-                client.Start()?;
-                log(&format!("Low-latency mic playback: {min} frames per period ({f:?})"));
-                return Ok(MicOut { client, render, event, buffer_frames, period_frames: min, fmt: f, _capture_keepalive: cap_keep });
-            }
-        }
-    }
-    let fmt = pcm16(1, rate);
-    let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    // An ordinary shared stream on purpose. Measured on a real PC with a
+    // sine played into a Virtual Audio Cable line and recorded on its other
+    // side: a low-latency (IAudioClient3) stream comes out with blocks
+    // played out of place, 22 times per second at a 144-frame period, at
+    // every period at 48 frames, however full its buffer is. An ordinary
+    // 10 ms stream comes out untouched. That was the crackling microphone.
     let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
     let mut def = 0i64;
-    let mut min = 0i64;
-    let _ = client.GetDevicePeriod(Some(&mut def), Some(&mut min));
-    client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, &fmt, None)?;
+    let _ = client.GetDevicePeriod(Some(&mut def), None);
+    // The mix format when the rate matches (the case that was measured),
+    // else let Windows convert from mono 16-bit.
+    let mut fmt = describe(&pcm16(1, rate));
+    let mut done = false;
+    if let Ok(mix) = client.GetMixFormat() {
+        let f = describe(mix);
+        if f.rate == rate && client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, mix, None).is_ok() {
+            fmt = f;
+            done = true;
+        }
+        CoTaskMemFree(Some(mix as *const _));
+    }
+    let client = if done {
+        client
+    } else {
+        // A failed Initialize leaves the client unusable: take a new one.
+        let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
+        let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, &pcm16(1, rate), None)?;
+        client
+    };
     let event = Event::new()?;
     client.SetEventHandle(event.0)?;
     let render: IAudioRenderClient = client.GetService()?;
     let buffer_frames = client.GetBufferSize()?;
     let period_frames = ((def.max(10_000) as u64 * rate as u64) / 10_000_000) as u32;
     client.Start()?;
-    Ok(MicOut { client, render, event, buffer_frames, period_frames: period_frames.max(1), fmt: describe(&fmt), _capture_keepalive: cap_keep })
+    log(&format!("Mic playback: ordinary shared stream, period {period_frames} frames ({fmt:?})"));
+    Ok(MicOut { client, render, event, buffer_frames, period_frames: period_frames.max(1), fmt, _capture_keepalive: cap_keep })
 }
 
 /// Plays the microphone into the virtual cable: from the network (`queue`)
@@ -1127,10 +1120,10 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer, mut local: spsc::C
             st.mic = source.as_ref().map(|e| e.name.clone()).unwrap_or_else(|| sink.name.clone());
             st.mic_error = None;
         }
-        // Keep two engine periods queued, and never less than 6 ms: with
-        // VAC's 1 ms period two periods (2 ms) were shorter than the cable's
-        // own 3 ms transfer interval and the microphone crackled.
-        let target = (out.period_frames * 2).max(rate * 6 / 1000).min(out.buffer_frames);
+        // Windows takes one period (10 ms) at once right before it
+        // signals the event: keep one period plus 4 ms queued, so a late
+        // wake-up never leaves it short.
+        let target = (out.period_frames + rate * 4 / 1000).min(out.buffer_frames);
         let (mut mic_lat_sum, mut mic_lat_n) = (0i64, 0i64);
         let mut was_local = sh.local_active.load(Ordering::Relaxed);
         let err: Option<windows::core::Error> = loop {
