@@ -120,11 +120,11 @@ statistics back twice per second; Windows adds its own mixer period
     plays into Game too (no separate Chat channel, ChatMix has no effect).
   - **Preferred since build 22: Virtual Audio Cable (VAC)**, paid (trial
     available). Windows only hands loopback audio over in 10 ms blocks on any
-    cable; VAC's recording side delivers ~1 ms blocks in shared mode (tested on
-    a real PC: ~6 ms from the Windows mixer to AudioRelay, against 45 ms and
-    more through the VB-Cable loopback). VB-Cable's recording side only gave
-    silence there. AudioRelay measures the cable delay against the loopback by
-    cross-correlation and uses whichever path is faster. Layout: 1 VAC line =
+    cable, but VAC's loopback is far quicker than VB-Cable's (measured on a
+    real PC: ~9 ms from the Windows mixer to AudioRelay, against 45–67 ms).
+    VAC's recording side has 1 ms blocks but was ~14 ms slower for ordinary
+    apps, so it is only used with `cable_capture = 1` (AudioRelay then
+    measures its delay against the loopback and keeps the faster path). Layout: 1 VAC line =
     Game + Chat, mic on VB-CABLE; 3 lines = Game / Chat / Mic.
 
   The cables keep their original names (an earlier version renamed them; it
@@ -470,7 +470,7 @@ AudioRelay needs one or two virtual cable drivers. You only install them;
 AudioRelay finds them and sets Windows by itself.
 
 1. **Virtual Audio Cable (VAC)** — the fast one (the sound reaches
-   AudioRelay in ~1 ms blocks instead of 10 ms). Download it from
+   AudioRelay ~40 ms sooner than through VB-Cable). Download it from
    <https://vac.muzychenko.net/en/download.htm>, run the setup **as
    administrator**, restart the PC.
    - The **trial** works fully but a voice says "trial" every few seconds

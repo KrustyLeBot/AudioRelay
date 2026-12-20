@@ -603,7 +603,10 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
         // that delay is measured against the loopback (same sound) and the
         // faster path wins.
         let vac = lay.kind == devices::CableKind::Vac;
-        let use_rec = vac || sh.cable_capture.load(Ordering::Relaxed);
+        // Measured on a real PC: for ordinary apps the VAC loopback is the
+        // fastest (~9 ms mixer → AudioRelay), its recording side ~14 ms
+        // slower. Recording side only with cable_capture = 1.
+        let use_rec = sh.cable_capture.load(Ordering::Relaxed);
         let cable_g = if use_rec { lay.game_rec.as_ref().and_then(|e| unsafe { open_cable(&e.id, vac) }) } else { None };
         let cable_c = match (&lay.chat_rec, &cable_g) {
             (Some(ch), Some(_)) => unsafe { open_cable(&ch.id, vac) },
@@ -748,6 +751,7 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
                     (true, Some(d), _) => format!("côté enregistrement du câble (délai du câble {:.1} ms)", d as f64 / 1000.0),
                     (false, Some(d), _) => format!("loopback (côté enregistrement : {:.1} ms de délai, plus lent)", d as f64 / 1000.0),
                     (false, None, true) => "loopback (mesure du côté enregistrement : en attente de son)".into(),
+                    _ if vac => "loopback Virtual Audio Cable (le chemin le plus rapide)".into(),
                     _ => "loopback".into(),
                 };
             }
