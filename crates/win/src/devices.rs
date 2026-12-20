@@ -281,6 +281,22 @@ pub fn set_windows_defaults() -> bool {
     ok
 }
 
+/// Current Windows default endpoint ids (output and input, all roles).
+pub fn defaults() -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(en) = enumerator() else { return out };
+    for flow in [eRender, eCapture] {
+        for role in [eConsole, eCommunications] {
+            if let Ok(d) = unsafe { en.GetDefaultAudioEndpoint(flow, role) } {
+                if let Ok(id) = unsafe { d.GetId() } {
+                    out.push(unsafe { pwstr_to_string(id) });
+                }
+            }
+        }
+    }
+    out
+}
+
 fn set_default(id: &str, roles: &[ERole]) -> bool {
     use std::ffi::c_void;
     use windows::core::{IUnknown, GUID, HRESULT, PCWSTR};

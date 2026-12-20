@@ -6,6 +6,7 @@ pub mod clock;
 pub mod config;
 pub mod discovery;
 pub mod jitter;
+pub mod lag;
 pub mod mix;
 pub mod proto;
 pub mod server;

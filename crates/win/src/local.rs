@@ -36,11 +36,70 @@ struct Out {
     fmt: Fmt,
 }
 
-/// Render stream at the engine's minimum period (IAudioClient3), else a
-/// plain shared stream converted from 48 kHz 16-bit stereo.
-unsafe fn open_out(id: &str) -> windows::core::Result<Out> {
+/// Exclusive stream at the device's minimum period, polled (no event):
+/// the USB headset's shared-mode period is 10 ms, its exclusive one is
+/// much smaller. Apps play into the cables, so nobody else needs it.
+pub(crate) unsafe fn open_exclusive(dev: &IMMDevice, formats: &[WAVEFORMATEX], what: &str) -> Option<(IAudioClient, Fmt, u32)> {
+    for want in formats {
+        let Ok(client) = dev.Activate::<IAudioClient>(CLSCTX_ALL, None) else { return None };
+        if client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, want, None).is_err() {
+            continue;
+        }
+        let (mut def, mut min) = (0i64, 0i64);
+        if client.GetDevicePeriod(Some(&mut def), Some(&mut min)).is_err() || min <= 0 {
+            continue;
+        }
+        // Buffer of 3 periods, filled by polling every millisecond.
+        let mut period = min;
+        let mut r = client.Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, 0, 3 * period, period, want, None);
+        let mut client = client;
+        if let Err(e) = &r {
+            if e.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED {
+                let frames = client.GetBufferSize().unwrap_or(0) as i64;
+                period = (10_000_000 * frames / 3 + want.nSamplesPerSec as i64 - 1) / want.nSamplesPerSec as i64;
+                let Ok(c) = dev.Activate::<IAudioClient>(CLSCTX_ALL, None) else { return None };
+                client = c;
+                r = client.Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, 0, 3 * period, period, want, None);
+            }
+        }
+        match r {
+            Ok(()) => {
+                let f = describe(want);
+                let frames = ((period as u64 * RATE as u64) / 10_000_000).max(1) as u32;
+                log(&format!("{what}: exclusive, period {frames} frames ({} µs) ({f:?})", period / 10));
+                return Some((client, f, frames));
+            }
+            Err(e) => log(&format!("{what}: exclusive {}ch {}bit refused: {e}", { want.nChannels }, { want.wBitsPerSample })),
+        }
+    }
+    None
+}
+
+pub(crate) fn pcm(channels: u16, bits: u16) -> WAVEFORMATEX {
+    let mut f = pcm16(channels, RATE);
+    f.wBitsPerSample = bits;
+    f.nBlockAlign = channels * bits / 8;
+    f.nAvgBytesPerSec = RATE * f.nBlockAlign as u32;
+    f
+}
+
+/// Exclusive first, then the engine's minimum period (IAudioClient3), else
+/// a plain shared stream converted from 48 kHz 16-bit stereo.
+unsafe fn open_out(id: &str, channels: u16) -> windows::core::Result<Out> {
     use windows::core::Interface;
     let dev = devices::device_by_id(id)?;
+    let formats = [pcm(channels, 16), pcm(channels, 24), pcm(if channels == 1 { 2 } else { 1 }, 16)];
+    if let Some((client, fmt, period_frames)) = open_exclusive(&dev, &formats, "Local output") {
+        let render: IAudioRenderClient = client.GetService()?;
+        let buffer_frames = client.GetBufferSize()?;
+        // Start with silence in the buffer.
+        if let Ok(p) = render.GetBuffer(buffer_frames) {
+            std::ptr::write_bytes(p, 0, buffer_frames as usize * fmt.block);
+            let _ = render.ReleaseBuffer(buffer_frames, 0);
+        }
+        client.Start()?;
+        return Ok(Out { client, render, event: Event::new()?, buffer_frames, period_frames, fmt });
+    }
     if let Ok(c3) = dev.Activate::<IAudioClient3>(CLSCTX_ALL, None) {
         if let Ok(mix) = c3.GetMixFormat() {
             let f = describe(mix);
@@ -89,6 +148,11 @@ struct MicIn {
 unsafe fn open_mic(id: &str) -> windows::core::Result<MicIn> {
     use windows::core::Interface;
     let dev = devices::device_by_id(id)?;
+    if let Some((client, fmt, _)) = open_exclusive(&dev, &[pcm(1, 16), pcm(2, 16), pcm(1, 24), pcm(2, 24)], "Local mic") {
+        let capture: IAudioCaptureClient = client.GetService()?;
+        client.Start()?;
+        return Ok(MicIn { client, capture, fmt });
+    }
     if let Ok(c3) = dev.Activate::<IAudioClient3>(CLSCTX_ALL, None) {
         if let Ok(mix) = c3.GetMixFormat() {
             let f = describe(mix);
@@ -154,6 +218,18 @@ fn current(sh: &Shared) -> Option<LocalHeadset> {
     devices::find_local(&filter)
 }
 
+/// Sets the Windows defaults back to the cables when one of them points
+/// at the local headset.
+fn keep_defaults(hs: &LocalHeadset) -> bool {
+    let ids: Vec<&str> = [Some(&hs.game), hs.chat.as_ref(), hs.mic.as_ref()].into_iter().flatten().map(|e| e.id.as_str()).collect();
+    if devices::defaults().iter().any(|d| ids.contains(&d.as_str())) {
+        log("Windows moved its defaults to the headset; restoring the cables");
+        devices::set_windows_defaults();
+        return true;
+    }
+    false
+}
+
 pub fn local_thread(sh: Arc<Shared>, mut audio: spsc::Consumer, mut mic: spsc::Producer) {
     let _com = ComGuard::new();
     let _mm = Mmcss::pro_audio();
@@ -169,9 +245,15 @@ pub fn local_thread(sh: Arc<Shared>, mut audio: spsc::Consumer, mut mic: spsc::P
             sleep_unless_stopped(&sh, 1000);
             continue;
         };
+        // Windows moves its defaults to a headset that appears: put them
+        // back on the cables (which play on the headset) before opening it,
+        // so that apps leave it and the exclusive streams can open.
+        if keep_defaults(&hs) {
+            sleep_unless_stopped(&sh, 500);
+        }
         let opened = unsafe {
-            open_out(&hs.game.id).and_then(|g| match &hs.chat {
-                Some(c) => open_out(&c.id).map(|c| (g, Some(c))),
+            open_out(&hs.game.id, 2).and_then(|g| match &hs.chat {
+                Some(c) => open_out(&c.id, 1).map(|c| (g, Some(c))),
                 None => Ok((g, None)),
             })
         };
@@ -207,8 +289,10 @@ pub fn local_thread(sh: Arc<Shared>, mut audio: spsc::Consumer, mut mic: spsc::P
         sh.local_active.store(true, Ordering::Relaxed);
 
         let mut jb = JitterBuffer::new(JitterConfig::new(3, FRAMES_PER_PACKET, RATE, MIN_MARGIN_US));
-        let target = (game.period_frames * 2).min(game.buffer_frames);
-        let chat_target = chat.as_ref().map(|c| (c.period_frames * 2).min(c.buffer_frames)).unwrap_or(0);
+        // Queue one device period plus a little headroom (we poll every ms).
+        let headroom = |o: &Out| (o.period_frames + (o.period_frames / 2).max(96)).min(o.buffer_frames);
+        let target = headroom(&game);
+        let chat_target = chat.as_ref().map(headroom).unwrap_or(0);
         let mut chat_fifo: VecDeque<i16> = VecDeque::with_capacity(4096);
         let mut mic_ring: VecDeque<i16> = VecDeque::with_capacity(4096);
         let mut mic_ts = 0u64;
@@ -228,6 +312,9 @@ pub fn local_thread(sh: Arc<Shared>, mut audio: spsc::Consumer, mut mic: spsc::P
                 last_check = now;
                 if current(&sh).is_none_or(|h| h.game.id != hs.game.id) {
                     break None;
+                }
+                if keep_defaults(&hs) {
+                    log("Defaults restored while in local mode");
                 }
             }
             audio.drain(|d| {

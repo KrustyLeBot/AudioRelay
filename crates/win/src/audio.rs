@@ -43,6 +43,8 @@ pub struct AudioStatus {
     pub local_latency_us: u32,
     pub local_underruns: u32,
     pub local_error: Option<String>,
+    /// Which capture path is used for Game/Chat, for the stats.
+    pub capture_path: String,
 }
 
 pub struct Shared {
@@ -308,11 +310,92 @@ impl Ring {
     fn frames(&self) -> usize {
         self.data.len() / self.channels
     }
+    fn clear(&mut self) {
+        let n = self.frames();
+        self.drop_front(n);
+    }
+    fn end_ts(&self) -> u64 {
+        self.head_ts + self.frames() as u64 * 1_000_000 / RATE as u64
+    }
     fn drop_front(&mut self, frames: usize) {
         let n = (frames * self.channels).min(self.data.len());
         self.data.drain(..n);
         self.head_ts += frames as u64 * 1_000_000 / RATE as u64;
     }
+}
+
+/// Last half second of Game (mono), for the delay measurement.
+struct History {
+    data: VecDeque<f32>,
+    end_ts: u64,
+}
+
+impl History {
+    fn new() -> History {
+        History { data: VecDeque::with_capacity(HIST_FRAMES), end_ts: 0 }
+    }
+    /// Appends the frames the ring gained since it held `before` frames.
+    fn push(&mut self, ring: &Ring, before: usize) {
+        let n = ring.frames();
+        let new = n.saturating_sub(before);
+        for f in n - new..n {
+            let v = (ring.data[2 * f] as f32 + ring.data[2 * f + 1] as f32) / 65536.0;
+            self.data.push_back(v);
+        }
+        if self.data.len() > HIST_FRAMES {
+            let extra = self.data.len() - HIST_FRAMES;
+            self.data.drain(..extra);
+        }
+        self.end_ts = ring.end_ts();
+    }
+}
+
+const HIST_FRAMES: usize = RATE as usize / 2;
+
+/// One delay measurement: where does a 50 ms piece of the loopback sound
+/// show up in the cable recording?
+struct LagJob {
+    a: Vec<f32>,
+    a_end: u64,
+    b: Vec<f32>,
+    b_end: u64,
+}
+
+impl LagJob {
+    const WINDOW: usize = 2400;
+    /// Recent loopback audio left out, so the cable (later) has it too.
+    const RESERVE: usize = 2400;
+
+    fn new(a: &History, b: &History) -> Option<LagJob> {
+        if a.data.len() < Self::WINDOW + Self::RESERVE || b.data.len() < HIST_FRAMES / 2 {
+            return None;
+        }
+        Some(LagJob { a: a.data.iter().copied().collect(), a_end: a.end_ts, b: b.data.iter().copied().collect(), b_end: b.end_ts })
+    }
+
+    /// Returns (cable delay µs, correlation).
+    fn run(&self) -> Option<(i64, f32)> {
+        let fr = RATE as f64 / 1e6;
+        let s = self.a.len() - Self::RESERVE - Self::WINDOW;
+        let seg_ts = self.a_end as f64 - (self.a.len() - s) as f64 / fr;
+        // Index in b of the same timestamp.
+        let jb = self.b.len() as f64 - (self.b_end as f64 - seg_ts) * fr;
+        let base = jb.round() as isize;
+        let (lag, c) = audiorelay_core::lag::find_lag(&self.a[s..s + Self::WINDOW], &self.b, base, -240..=1920)?;
+        let frames = (base + lag) as f64 - jb;
+        Some(((frames / fr) as i64, c))
+    }
+}
+
+/// Exclusive, small-period capture on a cable's recording side.
+unsafe fn open_cable(id: &str) -> Option<Loopback> {
+    let dev = devices::device_by_id(id).ok()?;
+    let formats = [pcm16(2, RATE), crate::local::pcm(2, 24), crate::local::pcm(2, 32)];
+    let (client, fmt, frames) = crate::local::open_exclusive(&dev, &formats, "cable capture")?;
+    let capture: IAudioCaptureClient = client.GetService().ok()?;
+    client.Start().ok()?;
+    log(&format!("Cable recording side '{id}': exclusive, {frames} frames per period"));
+    Some(Loopback { client, capture, event: Event::new().ok()?, fmt, _keepalive: None, engine_period_us: 0, low_latency: true })
 }
 
 /// Drains one loopback stream into a ring. Returns the number of blocks
@@ -410,50 +493,176 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
         // before the loopback tap.
         sh.link.capture_us.store(g.engine_period_us, Ordering::Relaxed);
 
-        let mut game_ring = Ring::new(2);
-        let mut chat_ring = Ring::new(1);
-        let events: Vec<HANDLE> = match &c {
-            Some(c) => vec![g.event.0, c.event.0],
-            None => vec![g.event.0],
+        // Second path: the cables' recording side (CABLE-A/B Output), in
+        // exclusive mode at the driver's smallest period. Its blocks are
+        // small, but VB-Cable buffers the sound for a while: that delay is
+        // measured against the loopback (same sound) and the faster path wins.
+        let twin = |role: Option<Role>| match role {
+            Some(Role::Game) => devices::find(Role::InternalA),
+            Some(Role::GameAlt) => devices::find(Role::InternalAlt),
+            Some(Role::Chat) => devices::find(Role::InternalB),
+            _ => None,
         };
-        let (mut chunk_blocks, mut chunk_frames) = (0u64, 0u64);
+        let cable_g = twin(devices::classify(&game)).and_then(|e| unsafe { open_cable(&e.id) });
+        let cable_c = match (&chat, &cable_g) {
+            (Some(ch), Some(_)) => twin(devices::classify(ch)).and_then(|e| unsafe { open_cable(&e.id) }),
+            _ => None,
+        };
+        // Both cables, or none.
+        let (cable_g, cable_c) = match (cable_g, cable_c, chat.is_some()) {
+            (Some(g2), Some(c2), true) => (Some(g2), Some(c2)),
+            (Some(g2), _, false) => (Some(g2), None),
+            _ => (None, None),
+        };
+        if cable_g.is_none() {
+            log("Cable recording side: no low-latency stream; loopback only");
+        }
+
+        let mut lb_game = Ring::new(2);
+        let mut lb_chat = Ring::new(1);
+        let mut cb_game = Ring::new(2);
+        let mut cb_chat = Ring::new(1);
+        let mut events: Vec<HANDLE> = vec![g.event.0];
+        for l in [c.as_ref(), cable_g.as_ref(), cable_c.as_ref()].into_iter().flatten() {
+            events.push(l.event.0);
+        }
+        let (mut lb_blocks, mut lb_frames, mut cb_blocks, mut cb_frames) = (0u64, 0u64, 0u64, 0u64);
+        let (mut lb_chunk_us, mut cb_chunk_us) = (10_000i64, 0i64);
+        // Delay measurement, in a helper thread (a few ms of maths).
+        let mut hist_lb = History::new();
+        let mut hist_cb = History::new();
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<LagJob>();
+        let (res_tx, res_rx) = std::sync::mpsc::channel::<Option<(i64, f32)>>();
+        if cable_g.is_some() {
+            std::thread::Builder::new()
+                .name("lag".into())
+                .spawn(move || {
+                    while let Ok(j) = job_rx.recv() {
+                        let _ = res_tx.send(j.run());
+                    }
+                })
+                .ok();
+        }
+        let mut last_job = now_us();
+        let mut job_busy = false;
+        let mut lags: VecDeque<i64> = VecDeque::new();
+        let mut vb_delay: Option<i64> = None;
+        let mut use_cable = false;
         let err = loop {
             if sh.stop.load(Ordering::Relaxed) {
                 break None;
             }
             // The loopback event only fires once per client period (10 ms):
             // poll every millisecond (timeBeginPeriod(1) is set at start) so
-            // each engine period's block leaves as soon as it exists.
+            // each block leaves as soon as it exists.
             unsafe {
                 let _ = WaitForMultipleObjects(&events, false, 1);
             }
-            match unsafe { drain(&g, &mut game_ring, false) } {
+            let before = lb_game.frames();
+            match unsafe { drain(&g, &mut lb_game, false) } {
                 Ok((b, f)) => {
-                    chunk_blocks += b as u64;
-                    chunk_frames += f as u64;
+                    lb_blocks += b as u64;
+                    lb_frames += f as u64;
                 }
                 Err(e) => break Some(e),
             }
-            if chunk_blocks >= 200 {
-                if let Ok(mut st) = sh.status.try_lock() {
-                    st.capture_chunk_us = (chunk_frames * 1_000_000 / chunk_blocks / RATE as u64) as u32;
-                }
-                chunk_blocks = 0;
-                chunk_frames = 0;
+            if cable_g.is_some() {
+                hist_lb.push(&lb_game, before);
             }
             if let Some(c) = &c {
-                if let Err(e) = unsafe { drain(c, &mut chat_ring, true) } {
+                if let Err(e) = unsafe { drain(c, &mut lb_chat, true) } {
                     break Some(e);
                 }
             }
+            if let Some(cg) = &cable_g {
+                let before = cb_game.frames();
+                match unsafe { drain(cg, &mut cb_game, false) } {
+                    Ok((b, f)) => {
+                        cb_blocks += b as u64;
+                        cb_frames += f as u64;
+                    }
+                    Err(e) => break Some(e),
+                }
+                hist_cb.push(&cb_game, before);
+            }
+            if let Some(cc) = &cable_c {
+                if let Err(e) = unsafe { drain(cc, &mut cb_chat, true) } {
+                    break Some(e);
+                }
+            }
+            if lb_blocks >= 100 {
+                lb_chunk_us = (lb_frames * 1_000_000 / lb_blocks / RATE as u64) as i64;
+                lb_blocks = 0;
+                lb_frames = 0;
+            }
+            if cb_blocks >= 300 {
+                cb_chunk_us = (cb_frames * 1_000_000 / cb_blocks / RATE as u64) as i64;
+                cb_blocks = 0;
+                cb_frames = 0;
+            }
+
+            // VB-Cable delay: one measurement every second while there is sound.
+            if let Ok(r) = res_rx.try_recv() {
+                job_busy = false;
+                if let Some((lag, corr)) = r {
+                    if corr > 0.8 && (0..40_000).contains(&lag) {
+                        lags.push_back(lag);
+                        if lags.len() > 9 {
+                            lags.pop_front();
+                        }
+                        let v: Vec<i64> = lags.iter().copied().collect();
+                        let d = audiorelay_core::lag::median(&v);
+                        if d != vb_delay && lags.len() >= 3 {
+                            vb_delay = d;
+                            if lags.len() == 3 {
+                                log(&format!("VB-Cable delay measured: {} µs (cable blocks {} µs, loopback blocks {} µs)", d.unwrap_or(0), cb_chunk_us, lb_chunk_us));
+                            }
+                        }
+                    }
+                }
+            }
+            let now = now_us();
+            if cable_g.is_some() && !job_busy && now.saturating_sub(last_job) > 1_000_000 {
+                last_job = now;
+                if let Some(j) = LagJob::new(&hist_lb, &hist_cb) {
+                    job_busy = job_tx.send(j).is_ok();
+                }
+            }
+            // Pick the path: the cable costs its delay plus its blocks, the
+            // loopback costs its (10 ms) blocks. 1 ms of hysteresis.
+            if let (Some(d), true) = (vb_delay, cb_chunk_us > 0) {
+                let cable_cost = d + cb_chunk_us;
+                let want = if use_cable { cable_cost < lb_chunk_us + 1_000 } else { cable_cost + 1_000 < lb_chunk_us };
+                if want != use_cable {
+                    use_cable = want;
+                    log(&format!("Capture path: {} (VB delay {d} µs, cable blocks {cb_chunk_us} µs, loopback blocks {lb_chunk_us} µs)", if want { "cable" } else { "loopback" }));
+                }
+            }
+            if let Ok(mut st) = sh.status.try_lock() {
+                st.capture_chunk_us = if use_cable { cb_chunk_us } else { lb_chunk_us } as u32;
+                st.capture_path = match (use_cable, vb_delay, cable_g.is_some()) {
+                    (true, Some(d), _) => format!("câble direct (délai VB-Cable {:.1} ms)", d as f64 / 1000.0),
+                    (false, Some(d), _) => format!("loopback (le câble direct ferait {:.1} ms de délai, plus lent)", d as f64 / 1000.0),
+                    (false, None, true) => "loopback (mesure du câble direct en attente de son)".into(),
+                    _ => "loopback".into(),
+                };
+            }
+            let (game_ring, chat_ring, shift) = if use_cable {
+                lb_game.clear();
+                lb_chat.clear();
+                (&mut cb_game, &mut cb_chat, vb_delay.unwrap_or(0) as u64)
+            } else {
+                cb_game.clear();
+                cb_chat.clear();
+                (&mut lb_game, &mut lb_chat, 0)
+            };
+
             let is_local = sh.local_active.load(Ordering::Relaxed);
             let fpp = if is_local { crate::local::FRAMES_PER_PACKET } else { sh.link.frames_per_packet() };
             if fpp == 0 {
                 // Not connected: keep the rings short.
-                let gf = game_ring.frames();
-                game_ring.drop_front(gf);
-                let cf = chat_ring.frames();
-                chat_ring.drop_front(cf);
+                game_ring.clear();
+                chat_ring.clear();
                 continue;
             }
             // Keep Chat aligned with Game: bounded backlog.
@@ -462,7 +671,8 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
                 chat_ring.drop_front(extra);
             }
             while game_ring.frames() >= fpp {
-                let ts = game_ring.head_ts;
+                // Time the sound left the Windows mixer.
+                let ts = game_ring.head_ts.saturating_sub(shift);
                 let chat_avail = chat_ring.frames().min(fpp);
                 for f in 0..fpp {
                     pkt[3 * f] = game_ring.data[2 * f];
@@ -500,6 +710,11 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
                 }
             }
         };
+        unsafe {
+            for l in [cable_g.as_ref(), cable_c.as_ref()].into_iter().flatten() {
+                let _ = l.client.Stop();
+            }
+        }
         unsafe {
             let _ = g.client.Stop();
             if let Some(c) = &c {

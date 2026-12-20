@@ -262,6 +262,9 @@ fn status_text(app: &App) -> String {
     if a.capture_chunk_us > 0 {
         t += &format!("  Blocs de capture Windows : {}\r\n", ms(a.capture_chunk_us));
     }
+    if !a.capture_path.is_empty() {
+        t += &format!("  Capture : {}\r\n", a.capture_path);
+    }
     t += &format!(
         "  Mixeur Windows : période {}{}\r\n",
         ms(a.engine_period_us),
