@@ -234,12 +234,20 @@ fn status_text(app: &App) -> String {
                 ms(s.latency_p99_us + cap)
             );
             t += &format!("  Capture Windows : {}  (du mixeur Windows à AudioRelay)\r\n", ms(cap));
-            t += &format!("  Mise en paquet  : {}\r\n", ms(s.packetize_us));
-            t += &format!("  Réseau (aller)  : {}\r\n", ms(s.network_us));
-            t += &format!("  Tampon de gigue : {}  (marge actuelle {})\r\n", ms(s.jitter_buffer_us), ms(s.target_margin_us));
+            // Receivers before build 29 read the packet header differently:
+            // their total is right, their breakdown is not.
+            if s.server_build >= 29 {
+                t += &format!("  Mise en paquet  : {}\r\n", ms(s.packetize_us));
+                t += &format!("  Réseau (aller)  : {}\r\n", ms(s.network_us));
+                t += &format!("  Tampon de gigue : {}  (marge actuelle {})\r\n", ms(s.jitter_buffer_us), ms(s.target_margin_us));
+            } else {
+                t += &format!("  Détail          : indisponible, récepteur trop ancien (build {}). Mets-le à jour.\r\n", s.server_build);
+            }
             t += &format!("  Sortie audio    : {}  (ALSA sur le Pi, AAudio/USB sur Android)\r\n", ms(s.alsa_buffer_us));
             t += "\r\n";
-            t += &format!("Gigue réseau      : {}\r\n", ms(s.jitter_us));
+            if s.server_build >= 29 {
+                t += &format!("Gigue réseau      : {}\r\n", ms(s.jitter_us));
+            }
         }
         Some(_) => t += "Latence           : en attente d'audio et de synchronisation d'horloge…\r\n\r\n",
         None => t += "Latence           : pas de statistiques du récepteur\r\n\r\n",
