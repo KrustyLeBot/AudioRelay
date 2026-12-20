@@ -6,8 +6,7 @@ use audiorelay_core::config::Config;
 use windows::core::PCWSTR;
 use windows::Win32::System::Registry::*;
 
-const HEADER: &str =
-    "AudioRelay (Windows). Edited by the app; safe to edit by hand when it is closed.
+const HEADER: &str = "AudioRelay (Windows). Edited by the app; safe to edit by hand when it is closed.
 server: optional fixed address of the Pi (empty = automatic discovery)
 local_mode: 1 = when the headset is plugged into this PC, play there directly (no network)
 local_device: words in the headset's Windows name, comma-separated";
@@ -27,11 +26,7 @@ impl Settings {
 
     pub fn load() -> Settings {
         let mut cfg = Config::load(&Self::path());
-        if cfg
-            .get("client_id")
-            .and_then(|v| v.parse::<u64>().ok())
-            .is_none()
-        {
+        if cfg.get("client_id").and_then(|v| v.parse::<u64>().ok()).is_none() {
             cfg.set("client_id", audiorelay_core::client::new_client_id());
         }
         if cfg.values.get("server").is_none() {
@@ -81,28 +76,14 @@ const RUN_VALUE: &str = "AudioRelay";
 
 fn open_run(write: bool) -> Option<HKEY> {
     let mut h = HKEY::default();
-    let access = if write {
-        KEY_SET_VALUE | KEY_QUERY_VALUE
-    } else {
-        KEY_QUERY_VALUE
-    };
+    let access = if write { KEY_SET_VALUE | KEY_QUERY_VALUE } else { KEY_QUERY_VALUE };
     let sub = wide(RUN_KEY);
-    let r = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(sub.as_ptr()),
-            Some(0),
-            access,
-            &mut h,
-        )
-    };
+    let r = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()), Some(0), access, &mut h) };
     r.is_ok().then_some(h)
 }
 
 pub fn autostart_enabled() -> bool {
-    let Some(h) = open_run(false) else {
-        return false;
-    };
+    let Some(h) = open_run(false) else { return false };
     let name = wide(RUN_VALUE);
     let r = unsafe { RegQueryValueExW(h, PCWSTR(name.as_ptr()), None, None, None, None) };
     unsafe {
@@ -116,15 +97,9 @@ pub fn set_autostart(on: bool) {
     let name = wide(RUN_VALUE);
     unsafe {
         if on {
-            let exe = std::env::current_exe()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
+            let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
             let value = format!("\"{exe}\"");
-            let mut data: Vec<u8> = value
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .flat_map(|c| c.to_le_bytes())
-                .collect();
+            let mut data: Vec<u8> = value.encode_utf16().chain(std::iter::once(0)).flat_map(|c| c.to_le_bytes()).collect();
             data.shrink_to_fit();
             let _ = RegSetValueExW(h, PCWSTR(name.as_ptr()), Some(0), REG_SZ, Some(&data));
         } else {

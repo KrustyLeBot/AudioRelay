@@ -18,11 +18,7 @@ pub fn platform_log(msg: &str) {
     {
         #[link(name = "log")]
         extern "C" {
-            fn __android_log_write(
-                prio: i32,
-                tag: *const std::ffi::c_char,
-                text: *const std::ffi::c_char,
-            ) -> i32;
+            fn __android_log_write(prio: i32, tag: *const std::ffi::c_char, text: *const std::ffi::c_char) -> i32;
         }
         if let Ok(t) = std::ffi::CString::new(msg.replace('\0', " ")) {
             // 4 = ANDROID_LOG_INFO.

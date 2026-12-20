@@ -126,16 +126,8 @@ pub fn run(o: Options) -> std::io::Result<()> {
         let stop = stop.clone();
         let mut h = H(data.clone(), o.json);
         std::thread::spawn(move || {
-            let disc = if manual.is_none() {
-                Some(Discovery::start())
-            } else {
-                None
-            };
-            let cfg = ClientConfig {
-                client_id: client::new_client_id(),
-                name: "fakepc".into(),
-                manual,
-            };
+            let disc = if manual.is_none() { Some(Discovery::start()) } else { None };
+            let cfg = ClientConfig { client_id: client::new_client_id(), name: "fakepc".into(), manual };
             client::run(
                 link,
                 cfg,
@@ -162,11 +154,7 @@ pub fn run(o: Options) -> std::io::Result<()> {
     // Skip the first two seconds (connection, clock sync, buffer settling).
     let steady: Vec<&Stats> = d.reports.iter().filter(|s| s.samples > 0).skip(4).collect();
     if steady.is_empty() {
-        println!(
-            "RESULT ok=false state={} reports={}",
-            d.state,
-            d.reports.len()
-        );
+        println!("RESULT ok=false state={} reports={}", d.state, d.reports.len());
         return Err(std::io::Error::other("no latency measured"));
     }
     let avg = steady.iter().map(|s| s.latency_avg_us as u64).sum::<u64>() / steady.len() as u64;

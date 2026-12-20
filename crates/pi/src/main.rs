@@ -7,9 +7,9 @@ mod cards;
 #[cfg(target_os = "linux")]
 mod fakepc;
 #[cfg(target_os = "linux")]
-mod install;
-#[cfg(target_os = "linux")]
 mod mixer;
+#[cfg(target_os = "linux")]
+mod install;
 #[cfg(target_os = "linux")]
 mod server;
 #[cfg(target_os = "linux")]
@@ -47,42 +47,22 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("help");
     let flag = |name: &str| args.iter().any(|a| a == name);
-    let opt = |name: &str| {
-        args.iter()
-            .position(|a| a == name)
-            .and_then(|i| args.get(i + 1))
-            .cloned()
-    };
+    let opt = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
 
     let result: std::io::Result<()> = match cmd {
         "run" => {
             let c = install::load_config();
             let key = c.get("key").and_then(auth::key_from_hex).or_else(|| {
-                std::env::var("AUDIORELAY_PASSWORD")
-                    .ok()
-                    .filter(|p| !p.is_empty())
-                    .map(|p| auth::derive_key(&p))
+                std::env::var("AUDIORELAY_PASSWORD").ok().filter(|p| !p.is_empty()).map(|p| auth::derive_key(&p))
             });
-            let profiles = std::fs::read_to_string(cards::PROFILES_PATH)
-                .unwrap_or_else(|_| cards::DEFAULT_PROFILES.to_string());
-            let name = c
-                .get("name")
-                .map(|s| s.to_string())
-                .unwrap_or_else(sysinfo::hostname);
+            let profiles = std::fs::read_to_string(cards::PROFILES_PATH).unwrap_or_else(|_| cards::DEFAULT_PROFILES.to_string());
+            let name = c.get("name").map(|s| s.to_string()).unwrap_or_else(sysinfo::hostname);
             let settings = server::Settings {
                 key,
-                port: opt("--port")
-                    .and_then(|p| p.parse().ok())
-                    .unwrap_or_else(|| c.get_or("port", audiorelay_core::proto::DEFAULT_PORT)),
+                port: opt("--port").and_then(|p| p.parse().ok()).unwrap_or_else(|| c.get_or("port", audiorelay_core::proto::DEFAULT_PORT)),
                 name,
-                packet_us: opt("--packet-us")
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or_else(|| c.get_or("packet_us", 2500u32))
-                    .clamp(1000, 5000),
-                alsa_period_us: opt("--period-us")
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or_else(|| c.get_or("alsa_period_us", 1000u32))
-                    .clamp(500, 20_000),
+                packet_us: opt("--packet-us").and_then(|v| v.parse().ok()).unwrap_or_else(|| c.get_or("packet_us", 2500u32)).clamp(1000, 5000),
+                alsa_period_us: opt("--period-us").and_then(|v| v.parse().ok()).unwrap_or_else(|| c.get_or("alsa_period_us", 1000u32)).clamp(500, 20_000),
                 alsa_periods: c.get_or("alsa_periods", 3u32).clamp(2, 8),
                 jitter_min_us: c.get_or("jitter_min_us", 500u32).min(40_000),
                 profiles,
@@ -108,24 +88,18 @@ fn main() {
             println!("Service         : {active}");
             match std::fs::read_to_string(server::STATUS_PATH) {
                 Ok(s) => print!("{s}"),
-                Err(_) => println!(
-                    "(pas d'état disponible : le service tourne-t-il ? journalctl -u audiorelay)"
-                ),
+                Err(_) => println!("(pas d'état disponible : le service tourne-t-il ? journalctl -u audiorelay)"),
             }
             Ok(())
         }
         "devices" => {
-            let profiles = std::fs::read_to_string(cards::PROFILES_PATH)
-                .unwrap_or_else(|_| cards::DEFAULT_PROFILES.to_string());
+            let profiles = std::fs::read_to_string(cards::PROFILES_PATH).unwrap_or_else(|_| cards::DEFAULT_PROFILES.to_string());
             let cards_found = cards::list_usb_cards(Path::new("/proc/asound"));
             if cards_found.is_empty() {
                 println!("Aucune carte son USB détectée.");
             }
             for c in &cards_found {
-                println!(
-                    "Carte {} : {} (USB {}) — sorties {:?}, entrées {:?}",
-                    c.index, c.name, c.usb_id, c.playback, c.capture
-                );
+                println!("Carte {} : {} (USB {}) — sorties {:?}, entrées {:?}", c.index, c.name, c.usb_id, c.playback, c.capture);
             }
             match cards::detect(&profiles) {
                 Some(h) => println!(
@@ -147,12 +121,7 @@ fn main() {
             json: flag("--quiet"),
         }),
         "version" | "--version" | "-V" => {
-            println!(
-                "audiorelay {} ({}, protocole {})",
-                audiorelay_core::version_string(),
-                install::ASSET,
-                audiorelay_core::proto::PROTOCOL_VERSION
-            );
+            println!("audiorelay {} ({}, protocole {})", audiorelay_core::version_string(), install::ASSET, audiorelay_core::proto::PROTOCOL_VERSION);
             Ok(())
         }
         _ => {

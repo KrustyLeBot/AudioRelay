@@ -36,9 +36,5 @@ const fn parse_u32(s: &str) -> u32 {
 
 /// Human-readable version, e.g. "build 42" or "dev".
 pub fn version_string() -> String {
-    if BUILD == 0 {
-        "dev".to_string()
-    } else {
-        format!("build {BUILD}")
-    }
+    if BUILD == 0 { "dev".to_string() } else { format!("build {BUILD}") }
 }

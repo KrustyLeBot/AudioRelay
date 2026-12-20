@@ -6,20 +6,11 @@ fn main() {
     println!("cargo:rerun-if-changed=AudioRelay.ico");
     let target = std::env::var("TARGET").unwrap_or_default();
     if target.ends_with("windows-msvc") {
-        let path = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap())
-            .join("AudioRelay.manifest");
+        let path = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("AudioRelay.manifest");
         println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
-        println!(
-            "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
-            path.display()
-        );
-        if std::env::var("HOST")
-            .unwrap_or_default()
-            .contains("windows")
-        {
-            embed_resource::compile("AudioRelay.rc", embed_resource::NONE)
-                .manifest_optional()
-                .unwrap();
+        println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}", path.display());
+        if std::env::var("HOST").unwrap_or_default().contains("windows") {
+            embed_resource::compile("AudioRelay.rc", embed_resource::NONE).manifest_optional().unwrap();
         }
     }
 }

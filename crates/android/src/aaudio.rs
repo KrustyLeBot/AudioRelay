@@ -19,14 +19,8 @@ pub const CALLBACK_RESULT_CONTINUE: i32 = 0;
 pub const ERROR_DISCONNECTED: i32 = -899;
 pub const CLOCK_MONOTONIC: i32 = 1;
 
-pub type DataCallback = unsafe extern "C" fn(
-    stream: *mut AAudioStream,
-    user: *mut c_void,
-    data: *mut c_void,
-    frames: i32,
-) -> i32;
-pub type ErrorCallback =
-    unsafe extern "C" fn(stream: *mut AAudioStream, user: *mut c_void, error: i32);
+pub type DataCallback = unsafe extern "C" fn(stream: *mut AAudioStream, user: *mut c_void, data: *mut c_void, frames: i32) -> i32;
+pub type ErrorCallback = unsafe extern "C" fn(stream: *mut AAudioStream, user: *mut c_void, error: i32);
 
 #[link(name = "aaudio")]
 extern "C" {
@@ -40,31 +34,15 @@ extern "C" {
     pub fn AAudioStreamBuilder_setFormat(b: *mut AAudioStreamBuilder, format: i32);
     pub fn AAudioStreamBuilder_setPerformanceMode(b: *mut AAudioStreamBuilder, mode: i32);
     pub fn AAudioStreamBuilder_setBufferCapacityInFrames(b: *mut AAudioStreamBuilder, frames: i32);
-    pub fn AAudioStreamBuilder_setDataCallback(
-        b: *mut AAudioStreamBuilder,
-        cb: Option<DataCallback>,
-        user: *mut c_void,
-    );
-    pub fn AAudioStreamBuilder_setErrorCallback(
-        b: *mut AAudioStreamBuilder,
-        cb: Option<ErrorCallback>,
-        user: *mut c_void,
-    );
-    pub fn AAudioStreamBuilder_openStream(
-        b: *mut AAudioStreamBuilder,
-        stream: *mut *mut AAudioStream,
-    ) -> i32;
+    pub fn AAudioStreamBuilder_setDataCallback(b: *mut AAudioStreamBuilder, cb: Option<DataCallback>, user: *mut c_void);
+    pub fn AAudioStreamBuilder_setErrorCallback(b: *mut AAudioStreamBuilder, cb: Option<ErrorCallback>, user: *mut c_void);
+    pub fn AAudioStreamBuilder_openStream(b: *mut AAudioStreamBuilder, stream: *mut *mut AAudioStream) -> i32;
     pub fn AAudioStreamBuilder_delete(b: *mut AAudioStreamBuilder) -> i32;
 
     pub fn AAudioStream_requestStart(s: *mut AAudioStream) -> i32;
     pub fn AAudioStream_requestStop(s: *mut AAudioStream) -> i32;
     pub fn AAudioStream_close(s: *mut AAudioStream) -> i32;
-    pub fn AAudioStream_read(
-        s: *mut AAudioStream,
-        buffer: *mut c_void,
-        frames: i32,
-        timeout_ns: i64,
-    ) -> i32;
+    pub fn AAudioStream_read(s: *mut AAudioStream, buffer: *mut c_void, frames: i32, timeout_ns: i64) -> i32;
     pub fn AAudioStream_getSampleRate(s: *mut AAudioStream) -> i32;
     pub fn AAudioStream_getChannelCount(s: *mut AAudioStream) -> i32;
     pub fn AAudioStream_getFormat(s: *mut AAudioStream) -> i32;
@@ -78,12 +56,7 @@ extern "C" {
     pub fn AAudioStream_getXRunCount(s: *mut AAudioStream) -> i32;
     pub fn AAudioStream_getFramesWritten(s: *mut AAudioStream) -> i64;
     pub fn AAudioStream_getFramesRead(s: *mut AAudioStream) -> i64;
-    pub fn AAudioStream_getTimestamp(
-        s: *mut AAudioStream,
-        clock: i32,
-        frame_position: *mut i64,
-        time_ns: *mut i64,
-    ) -> i32;
+    pub fn AAudioStream_getTimestamp(s: *mut AAudioStream, clock: i32, frame_position: *mut i64, time_ns: *mut i64) -> i32;
 }
 
 pub fn result_text(r: i32) -> String {

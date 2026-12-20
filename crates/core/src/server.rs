@@ -33,15 +33,8 @@ pub struct NetShared {
 
 /// Client table changes, sent to the audio code.
 pub enum NetEvent {
-    ClientUp {
-        slot: usize,
-        addr: SocketAddr,
-        session: u32,
-        name: String,
-    },
-    ClientDown {
-        slot: usize,
-    },
+    ClientUp { slot: usize, addr: SocketAddr, session: u32, name: String },
+    ClientDown { slot: usize },
 }
 
 #[derive(Debug, Clone)]
@@ -66,11 +59,9 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
     b
 }
 
+
 fn fallback_seed() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
 }
 
 struct Pending {
@@ -130,9 +121,7 @@ pub fn net_thread<T: From<NetEvent>>(
             Ok(v) => v,
             Err(_) => continue,
         };
-        let Ok((h, mut r)) = proto::read_header(&buf[..len]) else {
-            continue;
-        };
+        let Ok((h, mut r)) = proto::read_header(&buf[..len]) else { continue };
         let kind = Kind::from_u8(h.kind);
         if h.version != proto::PROTOCOL_VERSION {
             if !matches!(kind, Some(Kind::Reject) | Some(Kind::Beacon)) {
@@ -142,10 +131,7 @@ pub fn net_thread<T: From<NetEvent>>(
             continue;
         }
         let find = |clients: &[Option<ClientEntry>; MAX_CLIENTS]| {
-            clients.iter().position(|c| {
-                c.as_ref()
-                    .is_some_and(|c| c.session == h.session && c.addr == from)
-            })
+            clients.iter().position(|c| c.as_ref().is_some_and(|c| c.session == h.session && c.addr == from))
         };
         match kind {
             Some(Kind::Audio) => {
@@ -165,23 +151,15 @@ pub fn net_thread<T: From<NetEvent>>(
                 }
             }
             Some(Kind::Ping) => {
-                let Ok(p) = proto::read_ping(&mut r) else {
-                    continue;
-                };
+                let Ok(p) = proto::read_ping(&mut r) else { continue };
                 if let Some(i) = find(&clients) {
                     clients[i].as_mut().unwrap().last_seen = now;
                     let c = &shared.clients[i];
                     c.offset_us.store(p.offset_us, Ordering::Relaxed);
-                    c.offset_valid
-                        .store(p.flags & proto::PING_OFFSET_VALID != 0, Ordering::Relaxed);
+                    c.offset_valid.store(p.flags & proto::PING_OFFSET_VALID != 0, Ordering::Relaxed);
                     c.capture_us.store(p.capture_us, Ordering::Relaxed);
-                    c.paused
-                        .store(p.flags & proto::PING_PAUSED != 0, Ordering::Relaxed);
-                    let pong = proto::Pong {
-                        t1: p.t1,
-                        t2: now,
-                        t3: now_us(),
-                    };
+                    c.paused.store(p.flags & proto::PING_PAUSED != 0, Ordering::Relaxed);
+                    let pong = proto::Pong { t1: p.t1, t2: now, t3: now_us() };
                     let n = proto::write_pong(&mut out, h.session, &pong);
                     let _ = sock.send_to(&out[..n], from);
                 } else {
@@ -190,9 +168,7 @@ pub fn net_thread<T: From<NetEvent>>(
                 }
             }
             Some(Kind::Hello) => {
-                let Ok(m) = proto::read_hello(&mut r) else {
-                    continue;
-                };
+                let Ok(m) = proto::read_hello(&mut r) else { continue };
                 if settings.key.is_none() {
                     let n = proto::write_reject(&mut out, RejectReason::NoPassword);
                     let _ = sock.send_to(&out[..n], from);
@@ -200,39 +176,16 @@ pub fn net_thread<T: From<NetEvent>>(
                 }
                 pending.retain(|p| p.addr != from);
                 let nonce_s = random_bytes();
-                pending.push(Pending {
-                    addr: from,
-                    client_id: m.client_id,
-                    nonce_c: m.nonce,
-                    nonce_s,
-                    name: m.name.to_string(),
-                    at: now,
-                });
-                let n = proto::write_challenge(
-                    &mut out,
-                    &proto::Challenge {
-                        nonce: nonce_s,
-                        server_name: &settings.name,
-                    },
-                );
+                pending.push(Pending { addr: from, client_id: m.client_id, nonce_c: m.nonce, nonce_s, name: m.name.to_string(), at: now });
+                let n = proto::write_challenge(&mut out, &proto::Challenge { nonce: nonce_s, server_name: &settings.name });
                 let _ = sock.send_to(&out[..n], from);
             }
             Some(Kind::Auth) => {
-                let Ok(m) = proto::read_auth(&mut r) else {
-                    continue;
-                };
-                let Some(pi) = pending
-                    .iter()
-                    .position(|p| p.addr == from && p.client_id == m.client_id)
-                else {
-                    continue;
-                };
+                let Ok(m) = proto::read_auth(&mut r) else { continue };
+                let Some(pi) = pending.iter().position(|p| p.addr == from && p.client_id == m.client_id) else { continue };
                 let p = pending.swap_remove(pi);
                 let key = settings.key.unwrap();
-                if !auth::mac_eq(
-                    &m.mac,
-                    &auth::client_mac(&key, &p.nonce_c, &p.nonce_s, p.client_id),
-                ) {
+                if !auth::mac_eq(&m.mac, &auth::client_mac(&key, &p.nonce_c, &p.nonce_s, p.client_id)) {
                     log(&format!("Wrong password from {from}"));
                     let n = proto::write_reject(&mut out, RejectReason::BadPassword);
                     let _ = sock.send_to(&out[..n], from);
@@ -252,26 +205,13 @@ pub fn net_thread<T: From<NetEvent>>(
                 if session == 0 {
                     session = 1;
                 }
-                clients[si] = Some(ClientEntry {
-                    addr: from,
-                    client_id: p.client_id,
-                    session,
-                    last_seen: now,
-                });
+                clients[si] = Some(ClientEntry { addr: from, client_id: p.client_id, session, last_seen: now });
                 let c = &shared.clients[si];
                 c.session.store(session, Ordering::Relaxed);
                 c.offset_valid.store(false, Ordering::Relaxed);
                 c.paused.store(false, Ordering::Relaxed);
                 c.active.store(true, Ordering::Release);
-                let _ = cmd.send(
-                    NetEvent::ClientUp {
-                        slot: si,
-                        addr: from,
-                        session,
-                        name: p.name.clone(),
-                    }
-                    .into(),
-                );
+                let _ = cmd.send(NetEvent::ClientUp { slot: si, addr: from, session, name: p.name.clone() }.into());
                 let w = proto::Welcome {
                     mac: auth::server_mac(&key, &p.nonce_s, &p.nonce_c, session),
                     frames_per_packet: fpp,
@@ -294,3 +234,4 @@ pub fn net_thread<T: From<NetEvent>>(
         }
     }
 }
+

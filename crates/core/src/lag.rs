@@ -9,12 +9,7 @@
 /// Finds where `reference` best matches inside `target`, for start offsets
 /// `base + lag`, `lag` in `lags`. Returns `(lag, normalized correlation)`;
 /// `None` when the reference is silent or no offset fits in `target`.
-pub fn find_lag(
-    reference: &[f32],
-    target: &[f32],
-    base: isize,
-    lags: std::ops::RangeInclusive<isize>,
-) -> Option<(isize, f32)> {
+pub fn find_lag(reference: &[f32], target: &[f32], base: isize, lags: std::ops::RangeInclusive<isize>) -> Option<(isize, f32)> {
     let n = reference.len();
     let ea: f64 = reference.iter().map(|&v| (v as f64) * (v as f64)).sum();
     if n == 0 || ea / (n as f64) < 1e-7 {
@@ -70,11 +65,7 @@ mod tests {
     #[test]
     fn finds_known_delay() {
         // Music-like signal: noise plus a tone.
-        let src: Vec<f32> = noise(9600, 7)
-            .iter()
-            .enumerate()
-            .map(|(i, v)| v + 0.3 * (i as f32 * 0.05).sin())
-            .collect();
+        let src: Vec<f32> = noise(9600, 7).iter().enumerate().map(|(i, v)| v + 0.3 * (i as f32 * 0.05).sin()).collect();
         let delay = 317usize;
         let mut target = vec![0f32; delay];
         target.extend_from_slice(&src);

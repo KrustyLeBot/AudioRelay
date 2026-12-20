@@ -180,10 +180,7 @@ impl<'a> Writer<'a> {
         self.u8(end as u8).bytes(&s.as_bytes()[..end])
     }
     pub fn header(&mut self, kind: Kind, session: u32) -> &mut Self {
-        self.bytes(&MAGIC)
-            .u8(PROTOCOL_VERSION)
-            .u8(kind as u8)
-            .u32(session)
+        self.bytes(&MAGIC).u8(PROTOCOL_VERSION).u8(kind as u8).u32(session)
     }
 }
 
@@ -247,14 +244,7 @@ pub fn read_header(buf: &[u8]) -> Result<(Header, Reader<'_>)> {
     let version = r.u8()?;
     let kind = r.u8()?;
     let session = r.u32()?;
-    Ok((
-        Header {
-            version,
-            kind,
-            session,
-        },
-        r,
-    ))
+    Ok((Header { version, kind, session }, r))
 }
 
 // ---------------------------------------------------------------------------
@@ -352,19 +342,12 @@ pub struct Hello<'a> {
 
 pub fn write_hello(buf: &mut [u8], m: &Hello) -> usize {
     let mut w = Writer::new(buf);
-    w.header(Kind::Hello, 0)
-        .u64(m.client_id)
-        .bytes(&m.nonce)
-        .str(m.name);
+    w.header(Kind::Hello, 0).u64(m.client_id).bytes(&m.nonce).str(m.name);
     w.len()
 }
 
 pub fn read_hello<'a>(r: &mut Reader<'a>) -> Result<Hello<'a>> {
-    Ok(Hello {
-        client_id: r.u64()?,
-        nonce: r.array()?,
-        name: r.str()?,
-    })
+    Ok(Hello { client_id: r.u64()?, nonce: r.array()?, name: r.str()? })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -375,17 +358,12 @@ pub struct Challenge<'a> {
 
 pub fn write_challenge(buf: &mut [u8], m: &Challenge) -> usize {
     let mut w = Writer::new(buf);
-    w.header(Kind::Challenge, 0)
-        .bytes(&m.nonce)
-        .str(m.server_name);
+    w.header(Kind::Challenge, 0).bytes(&m.nonce).str(m.server_name);
     w.len()
 }
 
 pub fn read_challenge<'a>(r: &mut Reader<'a>) -> Result<Challenge<'a>> {
-    Ok(Challenge {
-        nonce: r.array()?,
-        server_name: r.str()?,
-    })
+    Ok(Challenge { nonce: r.array()?, server_name: r.str()? })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -401,10 +379,7 @@ pub fn write_auth(buf: &mut [u8], m: &Auth) -> usize {
 }
 
 pub fn read_auth(r: &mut Reader) -> Result<Auth> {
-    Ok(Auth {
-        client_id: r.u64()?,
-        mac: r.array()?,
-    })
+    Ok(Auth { client_id: r.u64()?, mac: r.array()? })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -440,9 +415,7 @@ pub fn read_welcome(r: &mut Reader) -> Result<Welcome> {
 /// Frozen layout: header (sender's version), reason u8, server protocol u8.
 pub fn write_reject(buf: &mut [u8], reason: RejectReason) -> usize {
     let mut w = Writer::new(buf);
-    w.header(Kind::Reject, 0)
-        .u8(reason as u8)
-        .u8(PROTOCOL_VERSION);
+    w.header(Kind::Reject, 0).u8(reason as u8).u8(PROTOCOL_VERSION);
     w.len()
 }
 
@@ -508,11 +481,7 @@ pub fn write_pong(buf: &mut [u8], session: u32, m: &Pong) -> usize {
 }
 
 pub fn read_pong(r: &mut Reader) -> Result<Pong> {
-    Ok(Pong {
-        t1: r.u64()?,
-        t2: r.u64()?,
-        t3: r.u64()?,
-    })
+    Ok(Pong { t1: r.u64()?, t2: r.u64()?, t3: r.u64()? })
 }
 
 pub fn write_bye(buf: &mut [u8], session: u32) -> usize {
@@ -526,10 +495,7 @@ pub fn write_bye(buf: &mut [u8], session: u32) -> usize {
 
 pub fn write_beacon(buf: &mut [u8], port: u16, name: &str) -> usize {
     let mut w = Writer::new(buf);
-    w.header(Kind::Beacon, 0)
-        .u8(PROTOCOL_VERSION)
-        .u16(port)
-        .str(name);
+    w.header(Kind::Beacon, 0).u8(PROTOCOL_VERSION).u16(port).str(name);
     w.len()
 }
 
@@ -665,20 +631,11 @@ mod tests {
         let n = write_audio(&mut buf, Kind::Audio, 42, &h, &samples);
         assert_eq!(n, HEADER_LEN + AUDIO_HEADER_LEN + 720);
         let (hd, mut r) = read_header(&buf[..n]).unwrap();
-        assert_eq!(
-            hd,
-            Header {
-                version: PROTOCOL_VERSION,
-                kind: Kind::Audio as u8,
-                session: 42
-            }
-        );
+        assert_eq!(hd, Header { version: PROTOCOL_VERSION, kind: Kind::Audio as u8, session: 42 });
         let (h2, payload) = read_audio(&mut r).unwrap();
         assert_eq!(h2, h);
-        let back: Vec<i16> = payload
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]))
-            .collect();
+        let back: Vec<i16> =
+            payload.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
         assert_eq!(back, samples);
     }
 
@@ -702,21 +659,12 @@ mod tests {
     #[test]
     fn handshake_roundtrip() {
         let mut buf = [0u8; MAX_PACKET];
-        let hello = Hello {
-            client_id: 7,
-            nonce: [3; NONCE_LEN],
-            name: "PC-fixe",
-        };
+        let hello = Hello { client_id: 7, nonce: [3; NONCE_LEN], name: "PC-fixe" };
         let n = write_hello(&mut buf, &hello);
         let (_, mut r) = read_header(&buf[..n]).unwrap();
         assert_eq!(read_hello(&mut r).unwrap(), hello);
 
-        let w = Welcome {
-            mac: [9; MAC_LEN],
-            frames_per_packet: 120,
-            mic_rate: 48000,
-            server_build: 12,
-        };
+        let w = Welcome { mac: [9; MAC_LEN], frames_per_packet: 120, mic_rate: 48000, server_build: 12 };
         let n = write_welcome(&mut buf, 99, &w);
         let (h, mut r) = read_header(&buf[..n]).unwrap();
         assert_eq!(h.session, 99);
@@ -745,10 +693,7 @@ mod tests {
         let n = write_beacon(&mut buf, DEFAULT_PORT, "audiorelay");
         let (h, mut r) = read_header(&buf[..n]).unwrap();
         assert_eq!(h.kind, Kind::Beacon as u8);
-        assert_eq!(
-            read_beacon(&mut r).unwrap(),
-            (PROTOCOL_VERSION, DEFAULT_PORT, "audiorelay")
-        );
+        assert_eq!(read_beacon(&mut r).unwrap(), (PROTOCOL_VERSION, DEFAULT_PORT, "audiorelay"));
         let n = write_reject(&mut buf, RejectReason::VersionMismatch);
         let (_, mut r) = read_header(&buf[..n]).unwrap();
         assert_eq!(read_reject(&mut r).unwrap(), (2, PROTOCOL_VERSION));

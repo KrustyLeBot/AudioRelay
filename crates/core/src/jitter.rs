@@ -47,12 +47,7 @@ pub struct JitterConfig {
 }
 
 impl JitterConfig {
-    pub fn new(
-        channels: usize,
-        frames_per_packet: usize,
-        sample_rate: u32,
-        min_margin_us: u32,
-    ) -> Self {
+    pub fn new(channels: usize, frames_per_packet: usize, sample_rate: u32, min_margin_us: u32) -> Self {
         let us = |v: u32| (v as u64 * sample_rate as u64 / 1_000_000) as u32;
         JitterConfig {
             channels,
@@ -294,9 +289,7 @@ impl JitterBuffer {
             // sliding phase between sender and receiver is visible).
             let cursor = self.read_pos + self.us_to_frames(meta.arrival as i64 - t as i64);
             let excess = self.note_delay(&meta);
-            self.window_min = self
-                .window_min
-                .min(start - cursor + self.us_to_frames(excess));
+            self.window_min = self.window_min.min(start - cursor + self.us_to_frames(excess));
         }
 
         let slot = ext.rem_euclid(self.cfg.slots as i64) as usize;
@@ -344,10 +337,7 @@ impl JitterBuffer {
         } else {
             self.in_spike = false;
         }
-        self.counters.max_excess_us = self
-            .counters
-            .max_excess_us
-            .max(excess.min(u32::MAX as i64) as u32);
+        self.counters.max_excess_us = self.counters.max_excess_us.max(excess.min(u32::MAX as i64) as u32);
         let bin = ((excess / HIST_BIN_US) as usize).min(HIST_BINS - 1);
         self.hist[0][bin] = self.hist[0][bin].saturating_add(1);
         excess
@@ -355,9 +345,7 @@ impl JitterBuffer {
 
     /// 99th percentile of the recent delay excess, in frames (0 if unknown).
     fn jitter_p99_frames(&self) -> i64 {
-        let total: u32 = (0..HIST_BINS)
-            .map(|b| self.hist[0][b] as u32 + self.hist[1][b] as u32)
-            .sum();
+        let total: u32 = (0..HIST_BINS).map(|b| self.hist[0][b] as u32 + self.hist[1][b] as u32).sum();
         if total < 100 {
             return 0;
         }
@@ -377,10 +365,7 @@ impl JitterBuffer {
     fn frame_base(&self, pos: i64) -> Option<usize> {
         let ext = pos.div_euclid(self.fpp);
         let slot = ext.rem_euclid(self.cfg.slots as i64) as usize;
-        (self.seqs[slot] == ext).then(|| {
-            (slot * self.cfg.frames_per_packet + (pos - ext * self.fpp) as usize)
-                * self.cfg.channels
-        })
+        (self.seqs[slot] == ext).then(|| (slot * self.cfg.frames_per_packet + (pos - ext * self.fpp) as usize) * self.cfg.channels)
     }
 
     fn us_to_frames(&self, us: i64) -> i64 {
@@ -407,11 +392,7 @@ impl JitterBuffer {
         }
 
         // Drift / size correction: play a little faster or slower.
-        let slew = if self.pending.abs() > 2 * self.fpp {
-            SLEW_LARGE
-        } else {
-            SLEW_SMALL
-        };
+        let slew = if self.pending.abs() > 2 * self.fpp { SLEW_LARGE } else { SLEW_SMALL };
         let step: u32 = if self.pending > 0 && self.newest_end - self.read_pos > frames as i64 + 2 {
             ONE + slew
         } else if self.pending < 0 {
@@ -443,23 +424,13 @@ impl JitterBuffer {
                 Some(base) => {
                     if !info_done {
                         let slot = ext.rem_euclid(self.cfg.slots as i64) as usize;
-                        info = ReadInfo {
-                            meta: Some(self.meta[slot]),
-                            frame_offset: (self.read_pos - ext * self.fpp) as u32,
-                        };
+                        info = ReadInfo { meta: Some(self.meta[slot]), frame_offset: (self.read_pos - ext * self.fpp) as u32 };
                     }
-                    let next = if self.frac != 0 {
-                        self.frame_base(self.read_pos + 1)
-                    } else {
-                        None
-                    };
+                    let next = if self.frac != 0 { self.frame_base(self.read_pos + 1) } else { None };
                     for c in 0..ch {
                         let a = self.data[base + c] as i32;
                         let mut v = match next {
-                            Some(nb) => {
-                                a + (((self.data[nb + c] as i32 - a) as i64 * self.frac as i64)
-                                    >> 16) as i32
-                            }
+                            Some(nb) => a + (((self.data[nb + c] as i32 - a) as i64 * self.frac as i64) >> 16) as i32,
                             None => a,
                         };
                         if self.fade_in > 0 {
@@ -597,11 +568,7 @@ mod tests {
     }
 
     fn meta(seq: u32) -> PacketMeta {
-        PacketMeta {
-            capture_ts: seq as u64 * 2500,
-            send_offset_us: 2500,
-            arrival: 0,
-        }
+        PacketMeta { capture_ts: seq as u64 * 2500, send_offset_us: 2500, arrival: 0 }
     }
 
     #[test]
@@ -641,12 +608,7 @@ mod tests {
         assert_eq!(jb.counters.lost, 0);
         // Buffer shrank from ~3 packets to about the margin.
         let excess = jb.fill_frames() - jb.margin_frames();
-        assert!(
-            excess.abs() <= 20,
-            "fill {} margin {}",
-            jb.fill_frames(),
-            jb.margin_frames()
-        );
+        assert!(excess.abs() <= 20, "fill {} margin {}", jb.fill_frames(), jb.margin_frames());
     }
 
     /// Event simulation: the reader consumes one packet worth every 2500 µs of
@@ -662,10 +624,7 @@ mod tests {
         let end = seconds as f64 * 1e6;
         while next_read < end {
             if next_send <= next_read {
-                let m = PacketMeta {
-                    arrival: next_send as u64,
-                    ..meta(seq)
-                };
+                let m = PacketMeta { arrival: next_send as u64, ..meta(seq) };
                 jb.insert(seq, m, &packet(seq));
                 seq = seq.wrapping_add(1);
                 next_send += send_period;
@@ -689,8 +648,7 @@ mod tests {
                 (0..FPP)
                     .flat_map(|f| {
                         let t = (seq as usize * FPP + f) as f64 / 48_000.0;
-                        (((t * 440.0 * std::f64::consts::TAU).sin() * 10_000.0) as i16)
-                            .to_le_bytes()
+                        (((t * 440.0 * std::f64::consts::TAU).sin() * 10_000.0) as i16).to_le_bytes()
                     })
                     .collect()
             };
@@ -700,10 +658,7 @@ mod tests {
             let mut max_step = 0i32;
             while next_read < 20e6 {
                 if next_send <= next_read {
-                    let m = PacketMeta {
-                        arrival: next_send as u64,
-                        ..meta(seq)
-                    };
+                    let m = PacketMeta { arrival: next_send as u64, ..meta(seq) };
                     jb.insert(seq, m, &sine(seq));
                     seq += 1;
                     next_send += send_period;
@@ -723,17 +678,9 @@ mod tests {
                 }
             }
             // Slope of the sine: 10000 * 2π * 440 / 48000 ≈ 576 per sample.
-            assert!(
-                max_step < 640,
-                "ratio {ratio}: max step {max_step}, {:?}",
-                jb.counters
-            );
+            assert!(max_step < 640, "ratio {ratio}: max step {max_step}, {:?}", jb.counters);
             assert_eq!(jb.counters.underruns, 0, "{:?}", jb.counters);
-            assert!(
-                jb.counters.dropped_frames + jb.counters.inserted_frames > 100,
-                "{:?}",
-                jb.counters
-            );
+            assert!(jb.counters.dropped_frames + jb.counters.inserted_frames > 100, "{:?}", jb.counters);
         }
     }
 
@@ -763,11 +710,7 @@ mod tests {
         let mut margins = Vec::new();
         for (time, is_packet, seq) in events {
             if is_packet {
-                let m = PacketMeta {
-                    capture_ts: seq as u64 * 2500,
-                    send_offset_us: 0,
-                    arrival: time,
-                };
+                let m = PacketMeta { capture_ts: seq as u64 * 2500, send_offset_us: 0, arrival: time };
                 jb.insert(seq, m, &packet(seq));
             } else {
                 jb.read(&mut out, 96, time);
@@ -789,11 +732,7 @@ mod tests {
         let jb = simulate(1.0005, 60);
         // 60 s * 48000 * 0.0005 = 1440 surplus frames must be dropped.
         assert!(jb.counters.dropped_frames >= 1200, "{:?}", jb.counters);
-        assert!(
-            jb.fill_frames() < 2 * FPP as i64,
-            "fill {}",
-            jb.fill_frames()
-        );
+        assert!(jb.fill_frames() < 2 * FPP as i64, "fill {}", jb.fill_frames());
         assert_eq!(jb.counters.underruns, 0, "{:?}", jb.counters);
     }
 
@@ -889,9 +828,7 @@ mod tests {
     fn odd_read_sizes() {
         let mut jb = JitterBuffer::new(JitterConfig::new(3, FPP, 48_000, 1_000));
         let mut out = vec![0i16; 3 * 64];
-        let pk: Vec<u8> = (0..FPP * 3)
-            .flat_map(|i| (i as i16).to_le_bytes())
-            .collect();
+        let pk: Vec<u8> = (0..FPP * 3).flat_map(|i| (i as i16).to_le_bytes()).collect();
         for s in 0..400u32 {
             jb.insert(s, meta(s), &pk);
             // 120 frames per packet consumed as 64 + 56.

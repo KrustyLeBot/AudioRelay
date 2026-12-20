@@ -16,10 +16,10 @@ use crate::alsa::{self, Direction, Pcm, XferError};
 use crate::cards::{self, Headset};
 use crate::sysinfo;
 use audiorelay_core::auth::Key;
+use audiorelay_core::server::{net_thread, NetEvent, NetSettings, NetShared, MAX_CLIENTS};
 use audiorelay_core::jitter::{JitterBuffer, JitterConfig, PacketMeta};
 use audiorelay_core::mix::Limiter;
 use audiorelay_core::proto::{self, Kind};
-use audiorelay_core::server::{net_thread, NetEvent, NetSettings, NetShared, MAX_CLIENTS};
 use audiorelay_core::spsc;
 use audiorelay_core::stats::{Avg, LatencyWindow};
 use std::net::{SocketAddr, UdpSocket};
@@ -57,6 +57,7 @@ impl Settings {
         (self.packet_us.clamp(1000, 5000) as u64 * proto::SAMPLE_RATE as u64 / 1_000_000) as usize
     }
 }
+
 
 #[derive(Default)]
 pub struct Shared {
@@ -102,42 +103,17 @@ pub struct Device {
 pub fn open_device(h: &Headset, s: &Settings) -> std::io::Result<Device> {
     // The PC applies the Windows volume: the headset stays at 100 %.
     match crate::mixer::max_playback(h.card) {
-        Ok(c) if !c.is_empty() => log(&format!(
-            "Volume set to 100 % on hw:{}: {}",
-            h.card,
-            c.join(", ")
-        )),
+        Ok(c) if !c.is_empty() => log(&format!("Volume set to 100 % on hw:{}: {}", h.card, c.join(", "))),
         Ok(_) => {}
         Err(e) => log(&format!("Cannot set the volume of hw:{}: {e}", h.card)),
     }
     let period = (s.alsa_period_us as u64 * proto::SAMPLE_RATE as u64 / 1_000_000).max(16) as u32;
-    let game = Pcm::open(
-        h.card,
-        h.game.device,
-        Direction::Playback,
-        h.game.channels,
-        proto::SAMPLE_RATE,
-        period,
-        s.alsa_periods,
-        false,
-    )?;
+    let game = Pcm::open(h.card, h.game.device, Direction::Playback, h.game.channels, proto::SAMPLE_RATE, period, s.alsa_periods, false)?;
     let chat = match &h.chat {
-        Some(c) => match Pcm::open(
-            h.card,
-            c.device,
-            Direction::Playback,
-            c.channels,
-            proto::SAMPLE_RATE,
-            period,
-            s.alsa_periods,
-            false,
-        ) {
+        Some(c) => match Pcm::open(h.card, c.device, Direction::Playback, c.channels, proto::SAMPLE_RATE, period, s.alsa_periods, false) {
             Ok(p) => Some(p),
             Err(e) => {
-                log(&format!(
-                    "Chat output hw:{},{} unavailable ({e}), mixing Chat into Game",
-                    h.card, c.device
-                ));
+                log(&format!("Chat output hw:{},{} unavailable ({e}), mixing Chat into Game", h.card, c.device));
                 None
             }
         },
@@ -146,22 +122,10 @@ pub fn open_device(h: &Headset, s: &Settings) -> std::io::Result<Device> {
     let mic = match &h.mic {
         Some(m) => {
             let mp = (s.alsa_period_us as u64 * m.rate as u64 / 1_000_000).max(16) as u32;
-            match Pcm::open(
-                h.card,
-                m.device,
-                Direction::Capture,
-                m.channels,
-                m.rate,
-                mp,
-                4,
-                false,
-            ) {
+            match Pcm::open(h.card, m.device, Direction::Capture, m.channels, m.rate, mp, 4, false) {
                 Ok(p) => Some(p),
                 Err(e) => {
-                    log(&format!(
-                        "Microphone hw:{},{} unavailable ({e})",
-                        h.card, m.device
-                    ));
+                    log(&format!("Microphone hw:{},{} unavailable ({e})", h.card, m.device));
                     None
                 }
             }
@@ -175,12 +139,7 @@ pub fn open_device(h: &Headset, s: &Settings) -> std::io::Result<Device> {
     if mic.is_none() {
         headset.mic = None;
     }
-    Ok(Device {
-        headset,
-        game,
-        chat,
-        mic,
-    })
+    Ok(Device { headset, game, chat, mic })
 }
 
 pub fn log(msg: &str) {
@@ -270,12 +229,7 @@ pub fn audio_thread(
             addr: None,
             session: 0,
             name: String::with_capacity(64),
-            jb: JitterBuffer::new(JitterConfig::new(
-                proto::UPSTREAM_CHANNELS,
-                fpp,
-                rate,
-                params.jitter_min_us,
-            )),
+            jb: JitterBuffer::new(JitterConfig::new(proto::UPSTREAM_CHANNELS, fpp, rate, params.jitter_min_us)),
             latency: LatencyWindow::new(),
             one_way: LatencyWindow::new(),
             packetize: Avg::default(),
@@ -327,8 +281,7 @@ pub fn audio_thread(
                     ));
                     if let Some(m) = &d.mic {
                         mic_rate = m.rate;
-                        mic_frames_per_packet =
-                            (m.rate as usize * fpp / rate as usize).clamp(8, 1024);
+                        mic_frames_per_packet = (m.rate as usize * fpp / rate as usize).clamp(8, 1024);
                     }
                     mic_fill = 0;
                     // Pre-fill one period of silence so the stream starts.
@@ -342,12 +295,7 @@ pub fn audio_thread(
                     shared.device_present.store(true, Ordering::Release);
                     dev = Some(d);
                 }
-                AudioCmd::Net(NetEvent::ClientUp {
-                    slot,
-                    addr,
-                    session,
-                    name,
-                }) => {
+                AudioCmd::Net(NetEvent::ClientUp { slot, addr, session, name }) => {
                     let s = &mut sources[slot];
                     s.active = true;
                     s.addr = Some(addr);
@@ -395,35 +343,19 @@ pub fn audio_thread(
 
         // 3. Drain the network queue into the jitter buffers.
         queue.drain(|d| {
-            let Ok((_, mut r)) = proto::read_header(&d.data[..d.len]) else {
-                return;
-            };
-            let Ok((h, payload)) = proto::read_audio(&mut r) else {
-                return;
-            };
+            let Ok((_, mut r)) = proto::read_header(&d.data[..d.len]) else { return };
+            let Ok((h, payload)) = proto::read_audio(&mut r) else { return };
             let s = &mut sources[d.tag as usize];
-            if !s.active
-                || h.channels as usize != proto::UPSTREAM_CHANNELS
-                || h.frames as usize != fpp
-            {
+            if !s.active || h.channels as usize != proto::UPSTREAM_CHANNELS || h.frames as usize != fpp {
                 return;
             }
-            if shared.net.clients[d.tag as usize]
-                .offset_valid
-                .load(Ordering::Relaxed)
-            {
-                let off = shared.net.clients[d.tag as usize]
-                    .offset_us
-                    .load(Ordering::Relaxed);
+            if shared.net.clients[d.tag as usize].offset_valid.load(Ordering::Relaxed) {
+                let off = shared.net.clients[d.tag as usize].offset_us.load(Ordering::Relaxed);
                 let arrival_pc = d.arrival as i64 - off;
                 let one_way = arrival_pc - (h.capture_ts as i64 + h.send_offset_us as i64);
                 s.one_way.add(one_way.max(0) as u32);
             }
-            let meta = PacketMeta {
-                capture_ts: h.capture_ts,
-                send_offset_us: h.send_offset_us,
-                arrival: d.arrival,
-            };
+            let meta = PacketMeta { capture_ts: h.capture_ts, send_offset_us: h.send_offset_us, arrival: d.arrival };
             s.jb.insert(h.seq, meta, payload);
         });
 
@@ -453,9 +385,7 @@ pub fn audio_thread(
             }
             // Latency of the first frame of this period.
             let c = &shared.net.clients[i];
-            if let (Some(m), true, true) =
-                (info.meta, c.offset_valid.load(Ordering::Relaxed), measure)
-            {
+            if let (Some(m), true, true) = (info.meta, c.offset_valid.load(Ordering::Relaxed), measure) {
                 let off = c.offset_us.load(Ordering::Relaxed);
                 let frame_us = info.frame_offset as i64 * 1_000_000 / rate as i64;
                 let alsa_us = delay_frames * 1_000_000 / rate as i64;
@@ -466,8 +396,7 @@ pub fn audio_thread(
                 // is not waiting either.
                 let ahead = m.send_offset_us as i64 - frame_us;
                 let packetize = ahead.max(0);
-                let network =
-                    (m.arrival as i64 - off) - (m.capture_ts as i64 + m.send_offset_us as i64);
+                let network = (m.arrival as i64 - off) - (m.capture_ts as i64 + m.send_offset_us as i64);
                 let wait = now as i64 - m.arrival as i64 + ahead.min(0);
                 if total > 0 && total < 1_000_000 {
                     s.latency.add(total as u32);
@@ -530,9 +459,7 @@ pub fn audio_thread(
                                 let h = proto::AudioHeader {
                                     seq: mic_seq,
                                     capture_ts: now_us().saturating_sub(age),
-                                    send_offset_us: (mic_fill as u64 * 1_000_000 / mic_rate as u64)
-                                        .min(i16::MAX as u64)
-                                        as i16,
+                                    send_offset_us: (mic_fill as u64 * 1_000_000 / mic_rate as u64).min(i16::MAX as u64) as i16,
                                     codec: proto::Codec::Pcm16 as u8,
                                     channels: 1,
                                     frames: mic_fill as u16,
@@ -541,13 +468,7 @@ pub fn audio_thread(
                                 mic_seq = mic_seq.wrapping_add(1);
                                 for s in sources.iter().filter(|s| s.active) {
                                     if let Some(a) = s.addr {
-                                        let n = proto::write_audio(
-                                            &mut out,
-                                            Kind::Mic,
-                                            s.session,
-                                            &h,
-                                            &mic_pkt[..mic_fill],
-                                        );
+                                        let n = proto::write_audio(&mut out, Kind::Mic, s.session, &h, &mic_pkt[..mic_fill]);
                                         let _ = sock.send_to(&out[..n], a);
                                     }
                                 }
@@ -593,8 +514,7 @@ pub fn audio_thread(
                 st.jitter_buffer_us = s.jbuf.get();
                 st.alsa_buffer_us = s.alsa.get();
                 st.jitter_us = s.one_way.percentile(99).saturating_sub(s.one_way.min());
-                st.target_margin_us =
-                    (s.jb.margin_frames().max(0) as u64 * 1_000_000 / rate as u64) as u32;
+                st.target_margin_us = (s.jb.margin_frames().max(0) as u64 * 1_000_000 / rate as u64) as u32;
                 st.packets_received = s.jb.counters.received;
                 st.packets_lost = s.jb.counters.lost;
                 st.packets_late = s.jb.counters.late;
@@ -644,8 +564,7 @@ pub fn audio_thread(
                 }
                 t.clients.clear();
                 for s in sources.iter().filter(|s| s.active) {
-                    t.clients
-                        .push(format_client(&s.name, s.addr, &s.last_stats));
+                    t.clients.push(format_client(&s.name, s.addr, &s.last_stats));
                 }
             }
         }
@@ -686,11 +605,7 @@ fn drop_device(dev: &mut Option<Box<Device>>, shared: &Shared, why: &str) {
 
 /// Waits until the PCM accepts at least one period (or timeout).
 fn wait_writable(p: &Pcm, timeout_ms: i32) -> bool {
-    let mut pfd = libc::pollfd {
-        fd: p.fd(),
-        events: libc::POLLOUT,
-        revents: 0,
-    };
+    let mut pfd = libc::pollfd { fd: p.fd(), events: libc::POLLOUT, revents: 0 };
     let r = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
     if r > 0 && pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
         // Underrun leaves the PCM in XRUN state with POLLERR: re-prepare.
@@ -721,11 +636,7 @@ fn write_all(p: &Pcm, samples: &[i16]) -> Result<(), XferError> {
 fn to_device(src: &[i16], src_ch: usize, dev_ch: usize, out: &mut [i16]) -> usize {
     let frames = src.len() / src_ch;
     for f in 0..frames {
-        let (l, r) = if src_ch == 1 {
-            (src[f], src[f])
-        } else {
-            (src[2 * f], src[2 * f + 1])
-        };
+        let (l, r) = if src_ch == 1 { (src[f], src[f]) } else { (src[2 * f], src[2 * f + 1]) };
         match dev_ch {
             1 => out[f] = ((l as i32 + r as i32) / 2) as i16,
             _ => {
@@ -776,37 +687,25 @@ pub fn run(settings: Settings) -> std::io::Result<()> {
         let s = settings.clone();
         let sh = shared.clone();
         let tx = tx.clone();
-        std::thread::Builder::new()
-            .name("net".into())
-            .stack_size(512 * 1024)
-            .spawn(move || {
-                if s.realtime && !set_realtime(70) {
-                    log("Note: could not set real-time priority for the network thread");
-                }
-                let ns = NetSettings {
-                    key: s.key,
-                    name: s.name.clone(),
-                    frames_per_packet: s.frames_per_packet() as u16,
-                };
-                net_thread(sock, ns, &sh.net, prod, tx, now_us, log)
-            })?
+        std::thread::Builder::new().name("net".into()).stack_size(512 * 1024).spawn(move || {
+            if s.realtime && !set_realtime(70) {
+                log("Note: could not set real-time priority for the network thread");
+            }
+            let ns = NetSettings { key: s.key, name: s.name.clone(), frames_per_packet: s.frames_per_packet() as u16 };
+            net_thread(sock, ns, &sh.net, prod, tx, now_us, log)
+        })?
     };
     let audio = {
         let sock = sock.try_clone()?;
         let sh = shared.clone();
         let p = AudioParams {
             fpp: settings.frames_per_packet(),
-            period_hint: (settings.alsa_period_us as usize * proto::SAMPLE_RATE as usize
-                / 1_000_000)
-                .max(16),
+            period_hint: (settings.alsa_period_us as usize * proto::SAMPLE_RATE as usize / 1_000_000).max(16),
             jitter_min_us: settings.jitter_min_us,
             realtime: settings.realtime,
             null_audio: settings.null_audio,
         };
-        std::thread::Builder::new()
-            .name("audio".into())
-            .stack_size(512 * 1024)
-            .spawn(move || audio_thread(sock, p, sh, cons, rx))?
+        std::thread::Builder::new().name("audio".into()).stack_size(512 * 1024).spawn(move || audio_thread(sock, p, sh, cons, rx))?
     };
 
     // Discovery: mDNS + broadcast beacon.
@@ -823,10 +722,7 @@ pub fn run(settings: Settings) -> std::io::Result<()> {
     loop {
         let _ = beacon.send_to(&bbuf[..blen], ("255.255.255.255", proto::BEACON_PORT));
         // Hotplug: look for a headset when none is open.
-        if !settings.null_audio
-            && !shared.device_present.load(Ordering::Acquire)
-            && last_detect.elapsed() >= Duration::from_secs(1)
-        {
+        if !settings.null_audio && !shared.device_present.load(Ordering::Acquire) && last_detect.elapsed() >= Duration::from_secs(1) {
             last_detect = Instant::now();
             shared.device_lost.store(false, Ordering::Release);
             match cards::detect(&settings.profiles) {
@@ -874,18 +770,8 @@ fn start_mdns(settings: &Settings) -> Option<mdns_sd::ServiceDaemon> {
         }
     };
     let host = format!("{}.local.", settings.name);
-    let props = [
-        ("proto", proto::PROTOCOL_VERSION.to_string()),
-        ("build", audiorelay_core::BUILD.to_string()),
-    ];
-    match mdns_sd::ServiceInfo::new(
-        proto::SERVICE_TYPE,
-        &settings.name,
-        &host,
-        "",
-        settings.port,
-        &props[..],
-    ) {
+    let props = [("proto", proto::PROTOCOL_VERSION.to_string()), ("build", audiorelay_core::BUILD.to_string())];
+    match mdns_sd::ServiceInfo::new(proto::SERVICE_TYPE, &settings.name, &host, "", settings.port, &props[..]) {
         Ok(info) => {
             if let Err(e) = daemon.register(info.enable_addr_auto()) {
                 log(&format!("mDNS registration failed: {e}"));
@@ -897,64 +783,32 @@ fn start_mdns(settings: &Settings) -> Option<mdns_sd::ServiceDaemon> {
 }
 
 fn write_status_file(settings: &Settings, shared: &Shared) {
-    let Ok(t) = shared.status.lock().map(|t| t.clone()) else {
-        return;
-    };
+    let Ok(t) = shared.status.lock().map(|t| t.clone()) else { return };
     let link = match shared.link.load(Ordering::Relaxed) {
         proto::LINK_ETHERNET => "Ethernet".to_string(),
         proto::LINK_WIFI => {
             let dbm = shared.wifi_dbm.load(Ordering::Relaxed);
             let q = shared.wifi_quality.load(Ordering::Relaxed);
-            if q == 255 {
-                "Wi-Fi".to_string()
-            } else {
-                format!("Wi-Fi, signal {dbm} dBm, qualité {q} %")
-            }
+            if q == 255 { "Wi-Fi".to_string() } else { format!("Wi-Fi, signal {dbm} dBm, qualité {q} %") }
         }
         _ => "inconnu".to_string(),
     };
     let mut s = String::new();
-    s.push_str(&format!(
-        "AudioRelay {}\n",
-        audiorelay_core::version_string()
-    ));
-    s.push_str(&format!(
-        "Nom réseau      : {} (UDP {})\n",
-        settings.name, settings.port
-    ));
-    s.push_str(&format!(
-        "Mot de passe    : {}\n",
-        if settings.key.is_some() {
-            "configuré"
-        } else {
-            "AUCUN (lancez sudo audiorelay password)"
-        }
-    ));
-    s.push_str(&format!(
-        "Casque          : {}\n",
-        if t.headset.is_empty() {
-            "aucun casque USB détecté".to_string()
-        } else {
-            format!("{} ({})", t.headset, t.route)
-        }
-    ));
+    s.push_str(&format!("AudioRelay {}\n", audiorelay_core::version_string()));
+    s.push_str(&format!("Nom réseau      : {} (UDP {})\n", settings.name, settings.port));
+    s.push_str(&format!("Mot de passe    : {}\n", if settings.key.is_some() { "configuré" } else { "AUCUN (lancez sudo audiorelay password)" }));
+    s.push_str(&format!("Casque          : {}\n", if t.headset.is_empty() { "aucun casque USB détecté".to_string() } else { format!("{} ({})", t.headset, t.route) }));
     if !t.alsa.is_empty() {
         s.push_str(&format!("ALSA            : {}\n", t.alsa));
     }
     s.push_str(&format!("Coupures ALSA   : {}\n", t.underruns));
-    s.push_str(&format!(
-        "CPU             : {:.1} %\n",
-        shared.cpu_permille.load(Ordering::Relaxed) as f64 / 10.0
-    ));
+    s.push_str(&format!("CPU             : {:.1} %\n", shared.cpu_permille.load(Ordering::Relaxed) as f64 / 10.0));
     s.push_str(&format!("Réseau          : {link}\n"));
     s.push_str(&format!("PC connectés    : {}\n", t.clients.len()));
     for c in &t.clients {
         s.push_str(&format!("  - {c}\n"));
     }
-    s.push_str(&format!(
-        "Mis à jour      : {} s après le démarrage\n",
-        now_us() / 1_000_000
-    ));
+    s.push_str(&format!("Mis à jour      : {} s après le démarrage\n", now_us() / 1_000_000));
     let _ = std::fs::create_dir_all("/run/audiorelay");
     let tmp = format!("{STATUS_PATH}.tmp");
     if std::fs::write(&tmp, s).is_ok() {

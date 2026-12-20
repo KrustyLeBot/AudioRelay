@@ -81,44 +81,21 @@ static STATUS_EDIT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIs
 
 pub fn message_box(text: &str, error: bool) {
     let t = wide(text);
-    let flags = if error {
-        MB_ICONERROR
-    } else {
-        MB_ICONINFORMATION
-    };
+    let flags = if error { MB_ICONERROR } else { MB_ICONINFORMATION };
     unsafe {
-        MessageBoxW(
-            None,
-            PCWSTR(t.as_ptr()),
-            w!("AudioRelay"),
-            flags | MB_OK | MB_SETFOREGROUND,
-        );
+        MessageBoxW(None, PCWSTR(t.as_ptr()), w!("AudioRelay"), flags | MB_OK | MB_SETFOREGROUND);
     }
 }
 
 fn ask_yes_no(text: &str) -> bool {
     let t = wide(text);
-    unsafe {
-        MessageBoxW(
-            None,
-            PCWSTR(t.as_ptr()),
-            w!("AudioRelay"),
-            MB_ICONQUESTION | MB_YESNO | MB_SETFOREGROUND,
-        ) == IDYES
-    }
+    unsafe { MessageBoxW(None, PCWSTR(t.as_ptr()), w!("AudioRelay"), MB_ICONQUESTION | MB_YESNO | MB_SETFOREGROUND) == IDYES }
 }
 
 fn open_url(url: &str) {
     let u = wide(url);
     unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            PCWSTR(u.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        );
+        ShellExecuteW(None, w!("open"), PCWSTR(u.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
     }
 }
 
@@ -162,18 +139,11 @@ fn make_icon(color: IconColor) -> HICON {
                 let (rr, gg, bb) = if ring { (255, 255, 255) } else { (r, g, b) };
                 let alpha = (a * 255.0) as u32;
                 let pm = |v: u32| v * alpha / 255;
-                px[(y * size + x) as usize] =
-                    (alpha << 24) | (pm(rr) << 16) | (pm(gg) << 8) | pm(bb);
+                px[(y * size + x) as usize] = (alpha << 24) | (pm(rr) << 16) | (pm(gg) << 8) | pm(bb);
             }
         }
         let mask = CreateBitmap(size, size, 1, 1, None);
-        let info = ICONINFO {
-            fIcon: TRUE,
-            xHotspot: 0,
-            yHotspot: 0,
-            hbmMask: mask,
-            hbmColor: color_bmp,
-        };
+        let info = ICONINFO { fIcon: TRUE, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color_bmp };
         let icon = CreateIconIndirect(&info).unwrap_or_default();
         let _ = DeleteObject(color_bmp.into());
         let _ = DeleteObject(mask.into());
@@ -213,10 +183,7 @@ fn link_label(s: &Stats) -> String {
             if s.wifi_quality == 255 {
                 "Wi-Fi".into()
             } else {
-                format!(
-                    "Wi-Fi, signal {} dBm (qualité {} %)",
-                    s.wifi_dbm, s.wifi_quality
-                )
+                format!("Wi-Fi, signal {} dBm (qualité {} %)", s.wifi_dbm, s.wifi_quality)
             }
         }
         _ => "inconnu".into(),
@@ -228,29 +195,16 @@ fn status_text(app: &App) -> String {
     let a: AudioStatus = app.audio.status.lock().unwrap().clone();
     let mut t = String::new();
     let state = u.state.clone().unwrap_or(State::Searching);
-    t += &format!(
-        "AudioRelay {}   (rafraîchi toutes les 0,5 s)\r\n\r\n",
-        audiorelay_core::version_string()
-    );
+    t += &format!("AudioRelay {}   (rafraîchi toutes les 0,5 s)\r\n\r\n", audiorelay_core::version_string());
     if app.audio.local_active.load(Ordering::Relaxed) {
-        t += &format!(
-            "MODE LOCAL        : casque branché sur ce PC ({})\r\n",
-            a.local_headset
-        );
+        t += &format!("MODE LOCAL        : casque branché sur ce PC ({})\r\n", a.local_headset);
         t += "                    rien ne passe par le réseau\r\n";
         if a.local_latency_us > 0 {
-            t += &format!(
-                "  Latence locale  : {}  (Windows → casque, capture comprise)\r\n",
-                ms(a.local_latency_us)
-            );
+            t += &format!("  Latence locale  : {}  (Windows → casque, capture comprise)\r\n", ms(a.local_latency_us));
         }
         t += &format!("  Coupures        : {}\r\n", a.local_underruns);
         if a.local_wake_us.1 > 0 {
-            t += &format!(
-                "  Réveil boucle   : {} en moyenne, {} au pire  (doit rester près de 1 ms)\r\n",
-                ms(a.local_wake_us.0),
-                ms(a.local_wake_us.1)
-            );
+            t += &format!("  Réveil boucle   : {} en moyenne, {} au pire  (doit rester près de 1 ms)\r\n", ms(a.local_wake_us.0), ms(a.local_wake_us.1));
         }
         t += "\r\n";
     } else if !app.audio.local_enabled.load(Ordering::Relaxed) {
@@ -267,10 +221,7 @@ fn status_text(app: &App) -> String {
         t += "                    EN PAUSE (rien n'est envoyé)\r\n";
     }
     t += "\r\n";
-    let fresh = u
-        .stats
-        .as_ref()
-        .filter(|_| now_us().saturating_sub(u.stats_at) < 2_000_000);
+    let fresh = u.stats.as_ref().filter(|_| now_us().saturating_sub(u.stats_at) < 2_000_000);
     match fresh {
         Some(s) if s.samples > 0 => {
             let cap = s.capture_us;
@@ -282,87 +233,42 @@ fn status_text(app: &App) -> String {
                 ms(s.latency_max_us + cap),
                 ms(s.latency_p99_us + cap)
             );
-            t += &format!(
-                "  Capture Windows : {}  (du mixeur Windows à AudioRelay)\r\n",
-                ms(cap)
-            );
+            t += &format!("  Capture Windows : {}  (du mixeur Windows à AudioRelay)\r\n", ms(cap));
             t += &format!("  Mise en paquet  : {}\r\n", ms(s.packetize_us));
             t += &format!("  Réseau (aller)  : {}\r\n", ms(s.network_us));
-            t += &format!(
-                "  Tampon de gigue : {}  (marge actuelle {})\r\n",
-                ms(s.jitter_buffer_us),
-                ms(s.target_margin_us)
-            );
-            t += &format!(
-                "  Sortie audio    : {}  (ALSA sur le Pi, AAudio/USB sur Android)\r\n",
-                ms(s.alsa_buffer_us)
-            );
+            t += &format!("  Tampon de gigue : {}  (marge actuelle {})\r\n", ms(s.jitter_buffer_us), ms(s.target_margin_us));
+            t += &format!("  Sortie audio    : {}  (ALSA sur le Pi, AAudio/USB sur Android)\r\n", ms(s.alsa_buffer_us));
             t += "\r\n";
             t += &format!("Gigue réseau      : {}\r\n", ms(s.jitter_us));
         }
-        Some(_) => {
-            t += "Latence           : en attente d'audio et de synchronisation d'horloge…\r\n\r\n"
-        }
+        Some(_) => t += "Latence           : en attente d'audio et de synchronisation d'horloge…\r\n\r\n",
         None => t += "Latence           : pas de statistiques du récepteur\r\n\r\n",
     }
     if let Some(s) = fresh {
-        t += &format!(
-            "Paquets           : reçus {}   perdus {}   en retard {}\r\n",
-            s.packets_received, s.packets_lost, s.packets_late
-        );
-        t += &format!(
-            "Coupures sortie   : {}   (débordements micro : {})\r\n",
-            s.alsa_underruns, s.mic_overruns
-        );
-        t += &format!(
-            "CPU du récepteur  : {:.1} %\r\n",
-            s.cpu_permille as f64 / 10.0
-        );
+        t += &format!("Paquets           : reçus {}   perdus {}   en retard {}\r\n", s.packets_received, s.packets_lost, s.packets_late);
+        t += &format!("Coupures sortie   : {}   (débordements micro : {})\r\n", s.alsa_underruns, s.mic_overruns);
+        t += &format!("CPU du récepteur  : {:.1} %\r\n", s.cpu_permille as f64 / 10.0);
         t += &format!("Réseau récepteur  : {}\r\n", link_label(s));
         t += &format!(
             "Casque            : {}\r\n",
-            if s.headset.is_empty() {
-                "aucun casque branché sur le récepteur".to_string()
-            } else {
-                format!("{} ({})", s.headset, s.route)
-            }
+            if s.headset.is_empty() { "aucun casque branché sur le récepteur".to_string() } else { format!("{} ({})", s.headset, s.route) }
         );
         t += &format!("PC connectés      : {}\r\n", s.clients);
         t += &format!("Version récepteur : build {}\r\n", s.server_build);
     }
     t += "\r\nPÉRIPHÉRIQUES WINDOWS\r\n";
-    t += &format!(
-        "  Game  : {}\r\n",
-        if a.game.is_empty() { "—" } else { &a.game }
-    );
-    t += &format!(
-        "  Chat  : {}\r\n",
-        if a.chat.is_empty() { "—" } else { &a.chat }
-    );
-    t += &format!(
-        "  Micro : {}  (tampon {})\r\n",
-        if a.mic.is_empty() { "—" } else { &a.mic },
-        ms(a.mic_fill_us)
-    );
+    t += &format!("  Game  : {}\r\n", if a.game.is_empty() { "—" } else { &a.game });
+    t += &format!("  Chat  : {}\r\n", if a.chat.is_empty() { "—" } else { &a.chat });
+    t += &format!("  Micro : {}  (tampon {})\r\n", if a.mic.is_empty() { "—" } else { &a.mic }, ms(a.mic_fill_us));
     if a.mic_latency_us > 0 {
-        t += &format!(
-            "  Latence micro : {}  (casque → micro virtuel Windows, sans Discord)\r\n",
-            ms(a.mic_latency_us)
-        );
+        t += &format!("  Latence micro : {}  (casque → micro virtuel Windows, sans Discord)\r\n", ms(a.mic_latency_us));
         t += &format!("  Coupures micro : {}\r\n", a.mic_underruns);
     }
     if a.capture_chunk_us > 0 {
-        t += &format!(
-            "  Blocs de capture : {}  (Windows les donne d'avance : aucun retard)\r\n",
-            ms(a.capture_chunk_us)
-        );
+        t += &format!("  Blocs de capture : {}  (Windows les donne d'avance : aucun retard)\r\n", ms(a.capture_chunk_us));
     }
     if a.capture_wake_us.1 > 0 {
-        t += &format!(
-            "  Réveil capture : {} en moyenne, {} au pire  (doit rester près de 1 ms)\r\n",
-            ms(a.capture_wake_us.0),
-            ms(a.capture_wake_us.1)
-        );
+        t += &format!("  Réveil capture : {} en moyenne, {} au pire  (doit rester près de 1 ms)\r\n", ms(a.capture_wake_us.0), ms(a.capture_wake_us.1));
     }
     if !a.cables.is_empty() {
         t += &format!("  Câbles : {}\r\n", a.cables);
@@ -373,11 +279,7 @@ fn status_text(app: &App) -> String {
     t += &format!(
         "  Mixeur Windows : période {}{}\r\n",
         ms(a.engine_period_us),
-        if a.low_latency {
-            " (mode faible latence actif)"
-        } else {
-            ""
-        }
+        if a.low_latency { " (mode faible latence actif)" } else { "" }
     );
     if let Some(e) = &a.capture_error {
         t += &format!("  ⚠ {e}\r\n");
@@ -395,11 +297,7 @@ fn tooltip(app: &App) -> String {
     drop(u);
     if app.audio.local_active.load(Ordering::Relaxed) {
         let l = app.audio.status.lock().unwrap().local_latency_us;
-        return if l > 0 {
-            format!("AudioRelay : casque sur ce PC, {:.0} ms", l as f64 / 1000.0)
-        } else {
-            "AudioRelay : casque sur ce PC".into()
-        };
+        return if l > 0 { format!("AudioRelay : casque sur ce PC, {:.0} ms", l as f64 / 1000.0) } else { "AudioRelay : casque sur ce PC".into() };
     }
     if app.link.paused.load(Ordering::Relaxed) {
         return "AudioRelay : en pause".into();
@@ -465,9 +363,7 @@ fn refresh(ctx: &mut Ctx) {
                         notify(ctx, "AudioRelay", &format!("Connecté à {server_name}."));
                     }
                 }
-                State::VersionMismatch(..) | State::PiRefusedNoPassword | State::TooManyClients => {
-                    notify(ctx, "AudioRelay", &s.label())
-                }
+                State::VersionMismatch(..) | State::PiRefusedNoPassword | State::TooManyClients => notify(ctx, "AudioRelay", &s.label()),
                 _ => {}
             }
         }
@@ -493,23 +389,12 @@ fn show_menu(hwnd: HWND) {
     let Some((app, state_label, lat, headset)) = with_ctx(|c| {
         let u = c.app.ui.lock().unwrap();
         let st = u.state.clone().unwrap_or(State::Searching).label();
-        let hs = u.stats.as_ref().map(|s| {
-            if s.headset.is_empty() {
-                "Casque : aucun".to_string()
-            } else {
-                format!("Casque : {}", s.headset)
-            }
-        });
+        let hs = u.stats.as_ref().map(|s| if s.headset.is_empty() { "Casque : aucun".to_string() } else { format!("Casque : {}", s.headset) });
         drop(u);
         if c.app.audio.local_active.load(Ordering::Relaxed) {
             let l = c.app.audio.status.lock().unwrap().local_latency_us;
             let lat = (l > 0).then(|| l as f64 / 1000.0);
-            return (
-                c.app.clone(),
-                "Mode local : casque sur ce PC".to_string(),
-                lat,
-                None,
-            );
+            return (c.app.clone(), "Mode local : casque sur ce PC".to_string(), lat, None);
         }
         (c.app.clone(), st, c.app.latency_ms(), hs)
     }) else {
@@ -531,30 +416,14 @@ fn show_menu(hwnd: HWND) {
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
         add(MF_STRING, ID_STATS, "Statistiques…");
         let paused = app.link.paused.load(Ordering::Relaxed);
-        add(
-            MF_STRING | if paused { MF_CHECKED } else { MF_UNCHECKED },
-            ID_PAUSE,
-            "Pause",
-        );
+        add(MF_STRING | if paused { MF_CHECKED } else { MF_UNCHECKED }, ID_PAUSE, "Pause");
         let local = app.audio.local_enabled.load(Ordering::Relaxed);
-        add(
-            MF_STRING | if local { MF_CHECKED } else { MF_UNCHECKED },
-            ID_LOCAL,
-            "Mode local (casque branché sur ce PC)",
-        );
+        add(MF_STRING | if local { MF_CHECKED } else { MF_UNCHECKED }, ID_LOCAL, "Mode local (casque branché sur ce PC)");
         let auto = settings::autostart_enabled();
-        add(
-            MF_STRING | if auto { MF_CHECKED } else { MF_UNCHECKED },
-            ID_AUTOSTART,
-            "Démarrage automatique",
-        );
+        add(MF_STRING | if auto { MF_CHECKED } else { MF_UNCHECKED }, ID_AUTOSTART, "Démarrage automatique");
         add(MF_STRING, ID_PASSWORD, "Mot de passe du récepteur…");
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
-        add(
-            MF_STRING,
-            ID_SETUP_HELP,
-            "Aide : réglages Windows et Discord",
-        );
+        add(MF_STRING, ID_SETUP_HELP, "Aide : réglages Windows et Discord");
         add(MF_STRING, ID_RENAME, "Reconfigurer (câbles et Windows)");
         add(MF_STRING, ID_UPDATE, "Rechercher une mise à jour");
         add(MF_STRING, ID_LOG, "Ouvrir le journal");
@@ -563,15 +432,7 @@ fn show_menu(hwnd: HWND) {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(hwnd);
-        let _ = TrackPopupMenu(
-            m,
-            TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
-            pt.x,
-            pt.y,
-            Some(0),
-            hwnd,
-            None,
-        );
+        let _ = TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, Some(0), hwnd, None);
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(m);
     }
@@ -613,25 +474,11 @@ fn on_command(hwnd: HWND, id: usize) {
                 message_box("Renommage des lignes annulé (il faut accepter la demande administrateur). Le reste marche quand même.", false);
             }
             with_ctx(|c| c.app.audio.device_gen.fetch_add(1, Ordering::Relaxed));
-            let cables = devices::layout()
-                .map(|l| l.describe())
-                .unwrap_or_else(|| "aucun câble virtuel".into());
+            let cables = devices::layout().map(|l| l.describe()).unwrap_or_else(|| "aucun câble virtuel".into());
             if devices::set_windows_defaults() {
-                message_box(
-                    &format!(
-                        "AudioRelay est reconfiguré ({cables}).\n\n{}",
-                        devices::setup_table()
-                    ),
-                    false,
-                );
+                message_box(&format!("AudioRelay est reconfiguré ({cables}).\n\n{}", devices::setup_table()), false);
             } else {
-                message_box(
-                    &format!(
-                        "Réglage automatique impossible. À faire à la main :\n\n{}",
-                        devices::setup_table()
-                    ),
-                    false,
-                );
+                message_box(&format!("Réglage automatique impossible. À faire à la main :\n\n{}", devices::setup_table()), false);
             }
         }
         ID_UPDATE => {
@@ -639,30 +486,15 @@ fn on_command(hwnd: HWND, id: usize) {
             // Reopen the statistics window at the same place after the update.
             let reopen = with_ctx(|c| unsafe {
                 let mut r = RECT::default();
-                (IsWindowVisible(c.status_hwnd).as_bool()
-                    && GetWindowRect(c.status_hwnd, &mut r).is_ok())
-                .then_some(r)
+                (IsWindowVisible(c.status_hwnd).as_bool() && GetWindowRect(c.status_hwnd, &mut r).is_ok()).then_some(r)
             })
             .flatten()
-            .map(|r| {
-                format!(
-                    "{},{},{},{}",
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top
-                )
-            });
+            .map(|r| format!("{},{},{},{}", r.left, r.top, r.right - r.left, r.bottom - r.top));
             std::thread::spawn(move || {
                 let msg = app::check_update(reopen);
                 with_update_result(msg);
                 unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(h as *mut _)),
-                        WM_UPDATE_DONE,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
+                    let _ = PostMessageW(Some(HWND(h as *mut _)), WM_UPDATE_DONE, WPARAM(0), LPARAM(0));
                 }
             });
         }
@@ -739,11 +571,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 /// Things to do once the UI runs: drivers check, renaming, welcome tip,
 /// password prompt.
 fn first_run_checks() {
-    let Some(app) = with_ctx(|c| c.app.clone()) else {
-        return;
-    };
-    let (missing_shown, welcome_shown, rename_tried) =
-        with_ctx(|c| (c.missing_shown, c.welcome_shown, c.rename_tried)).unwrap();
+    let Some(app) = with_ctx(|c| c.app.clone()) else { return };
+    let (missing_shown, welcome_shown, rename_tried) = with_ctx(|c| (c.missing_shown, c.welcome_shown, c.rename_tried)).unwrap();
 
     if !missing_shown {
         with_ctx(|c| c.missing_shown = true);
@@ -772,13 +601,7 @@ fn first_run_checks() {
     }
     if !rename_tried {
         with_ctx(|c| c.rename_tried = true);
-        let done_before = app
-            .settings
-            .lock()
-            .unwrap()
-            .cfg
-            .get("defaults_set")
-            .is_some();
+        let done_before = app.settings.lock().unwrap().cfg.get("defaults_set").is_some();
         if !done_before && !devices::missing().game {
             let ok = devices::set_windows_defaults();
             let mut st = app.settings.lock().unwrap();
@@ -787,28 +610,13 @@ fn first_run_checks() {
             st.save();
             drop(st);
             with_ctx(|c| c.welcome_shown = true);
-            let head = if ok {
-                "AudioRelay a réglé Windows."
-            } else {
-                "Réglage automatique impossible : faites-le à la main."
-            };
-            message_box(
-                &format!(
-                    "{head}\n\n{}\n\nDiscord : Paramètres > Voix et vidéo.",
-                    devices::setup_table()
-                ),
-                false,
-            );
+            let head = if ok { "AudioRelay a réglé Windows." } else { "Réglage automatique impossible : faites-le à la main." };
+            message_box(&format!("{head}\n\n{}\n\nDiscord : Paramètres > Voix et vidéo.", devices::setup_table()), false);
         }
     }
     if !welcome_shown {
         with_ctx(|c| c.welcome_shown = true);
-        let shown_before = app
-            .settings
-            .lock()
-            .unwrap()
-            .cfg
-            .get_bool("welcome_shown", false);
+        let shown_before = app.settings.lock().unwrap().cfg.get_bool("welcome_shown", false);
         if !shown_before {
             let mut st = app.settings.lock().unwrap();
             st.cfg.set("welcome_shown", "1");
@@ -860,29 +668,14 @@ unsafe extern "system" fn pw_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 fn prompt_password(wrong: bool) {
-    let Some((app, font)) = with_ctx(|c| (c.app.clone(), c.font)) else {
-        return;
-    };
+    let Some((app, font)) = with_ctx(|c| (c.app.clone(), c.font)) else { return };
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let style = WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
         let (w, h) = (420, 190);
         let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
         let y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
-        let Ok(dlg) = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_DLGMODALFRAME,
-            w!("AudioRelayPassword"),
-            w!("AudioRelay : mot de passe"),
-            style,
-            x,
-            y,
-            w,
-            h,
-            None,
-            None,
-            Some(hinst),
-            None,
-        ) else {
+        let Ok(dlg) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_DLGMODALFRAME, w!("AudioRelayPassword"), w!("AudioRelay : mot de passe"), style, x, y, w, h, None, None, Some(hinst), None) else {
             return;
         };
         let label = if wrong {
@@ -891,82 +684,15 @@ fn prompt_password(wrong: bool) {
             "Tapez le mot de passe choisi pendant « sudo audiorelay install »\nsur le Pi (ou dans l'app Android) :"
         };
         let lw = wide(label);
-        let mk = |ex: WINDOW_EX_STYLE,
-                  class: PCWSTR,
-                  text: PCWSTR,
-                  st: WINDOW_STYLE,
-                  x: i32,
-                  y: i32,
-                  cw: i32,
-                  ch: i32,
-                  id: i32| {
-            let hw = CreateWindowExW(
-                ex,
-                class,
-                text,
-                st | WS_CHILD | WS_VISIBLE,
-                x,
-                y,
-                cw,
-                ch,
-                Some(dlg),
-                Some(HMENU(id as isize as *mut _)),
-                Some(hinst),
-                None,
-            )
-            .unwrap_or_default();
-            SendMessageW(
-                hw,
-                WM_SETFONT,
-                Some(WPARAM(font.0 as usize)),
-                Some(LPARAM(1)),
-            );
+        let mk = |ex: WINDOW_EX_STYLE, class: PCWSTR, text: PCWSTR, st: WINDOW_STYLE, x: i32, y: i32, cw: i32, ch: i32, id: i32| {
+            let hw = CreateWindowExW(ex, class, text, st | WS_CHILD | WS_VISIBLE, x, y, cw, ch, Some(dlg), Some(HMENU(id as isize as *mut _)), Some(hinst), None).unwrap_or_default();
+            SendMessageW(hw, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
             hw
         };
-        mk(
-            WINDOW_EX_STYLE(0),
-            w!("STATIC"),
-            PCWSTR(lw.as_ptr()),
-            WINDOW_STYLE(0),
-            14,
-            12,
-            390,
-            40,
-            0,
-        );
-        let edit = mk(
-            WS_EX_CLIENTEDGE,
-            w!("EDIT"),
-            w!(""),
-            WINDOW_STYLE((ES_PASSWORD | ES_AUTOHSCROLL) as u32) | WS_TABSTOP,
-            14,
-            60,
-            380,
-            26,
-            ID_PW_EDIT,
-        );
-        mk(
-            WINDOW_EX_STYLE(0),
-            w!("BUTTON"),
-            w!("OK"),
-            WINDOW_STYLE(BS_DEFPUSHBUTTON as u32) | WS_TABSTOP,
-            214,
-            104,
-            85,
-            28,
-            IDOK.0,
-        );
-        mk(
-            WINDOW_EX_STYLE(0),
-            w!("BUTTON"),
-            w!("Annuler"),
-            WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
-            309,
-            104,
-            85,
-            28,
-            IDCANCEL.0,
-        );
+        mk(WINDOW_EX_STYLE(0), w!("STATIC"), PCWSTR(lw.as_ptr()), WINDOW_STYLE(0), 14, 12, 390, 40, 0);
+        let edit = mk(WS_EX_CLIENTEDGE, w!("EDIT"), w!(""), WINDOW_STYLE((ES_PASSWORD | ES_AUTOHSCROLL) as u32) | WS_TABSTOP, 14, 60, 380, 26, ID_PW_EDIT);
+        mk(WINDOW_EX_STYLE(0), w!("BUTTON"), w!("OK"), WINDOW_STYLE(BS_DEFPUSHBUTTON as u32) | WS_TABSTOP, 214, 104, 85, 28, IDOK.0);
+        mk(WINDOW_EX_STYLE(0), w!("BUTTON"), w!("Annuler"), WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP, 309, 104, 85, 28, IDCANCEL.0);
         let _ = SetForegroundWindow(dlg);
         let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(edit));
         PW_RESULT.with(|r| *r.borrow_mut() = None);
@@ -1003,9 +729,7 @@ static STATUS_COPY: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIs
 /// Puts `text` on the clipboard (CF_UNICODETEXT).
 unsafe fn set_clipboard(hwnd: HWND, text: &str) -> bool {
     use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-    };
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     let w = wide(&text.replace("\r\n", "\n").replace('\n', "\r\n"));
     if OpenClipboard(Some(hwnd)).is_err() {
@@ -1032,11 +756,8 @@ unsafe fn set_clipboard(hwnd: HWND, text: &str) -> bool {
 
 /// Statistics + the end of the log, for pasting into a message.
 fn copy_report(hwnd: HWND) {
-    let Some(mut text) = with_ctx(|c| status_text(&c.app)) else {
-        return;
-    };
-    let log =
-        std::fs::read_to_string(crate::util::app_dir().join("audiorelay.log")).unwrap_or_default();
+    let Some(mut text) = with_ctx(|c| status_text(&c.app)) else { return };
+    let log = std::fs::read_to_string(crate::util::app_dir().join("audiorelay.log")).unwrap_or_default();
     let lines: Vec<&str> = log.lines().collect();
     text.push_str("\r\nJOURNAL (fin)\r\n");
     for l in &lines[lines.len().saturating_sub(60)..] {
@@ -1045,10 +766,7 @@ fn copy_report(hwnd: HWND) {
     }
     let ok = unsafe { set_clipboard(hwnd, &text) };
     if !ok {
-        message_box(
-            "Copie impossible (presse-papiers occupé). Réessayez.",
-            false,
-        );
+        message_box("Copie impossible (presse-papiers occupé). Réessayez.", false);
     }
 }
 
@@ -1071,14 +789,7 @@ unsafe extern "system" fn status_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             let edit = STATUS_EDIT.load(Ordering::Relaxed);
             if edit != 0 {
-                let _ = MoveWindow(
-                    HWND(edit as *mut _),
-                    0,
-                    COPY_BAR,
-                    w,
-                    (h - COPY_BAR).max(0),
-                    true,
-                );
+                let _ = MoveWindow(HWND(edit as *mut _), 0, COPY_BAR, w, (h - COPY_BAR).max(0), true);
             }
             LRESULT(0)
         }
@@ -1114,9 +825,7 @@ fn register_class(name: PCWSTR, proc_: WNDPROC, hinst: HINSTANCE) {
             lpszClassName: name,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as isize as *mut _),
-            hIcon: LoadIconW(Some(hinst), PCWSTR(1 as *const u16))
-                .or_else(|_| LoadIconW(None, IDI_APPLICATION))
-                .unwrap_or_default(),
+            hIcon: LoadIconW(Some(hinst), PCWSTR(1 as *const u16)).or_else(|_| LoadIconW(None, IDI_APPLICATION)).unwrap_or_default(),
             ..Default::default()
         };
         RegisterClassW(&wc);
@@ -1130,55 +839,12 @@ pub fn run(app: Arc<App>) {
         register_class(w!("AudioRelayStatus"), Some(status_proc), hinst);
         register_class(w!("AudioRelayPassword"), Some(pw_proc), hinst);
 
-        let Ok(hwnd) = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("AudioRelayTray"),
-            w!("AudioRelay"),
-            WS_OVERLAPPED,
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            Some(hinst),
-            None,
-        ) else {
+        let Ok(hwnd) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("AudioRelayTray"), w!("AudioRelay"), WS_OVERLAPPED, 0, 0, 0, 0, None, None, Some(hinst), None) else {
             message_box("Impossible de créer la fenêtre AudioRelay.", true);
             return;
         };
-        let font = CreateFontW(
-            -15,
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            FIXED_PITCH.0 as u32,
-            w!("Consolas"),
-        );
-        let ui_font = CreateFontW(
-            -14,
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            0,
-            w!("Segoe UI"),
-        );
+        let font = CreateFontW(-15, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH.0 as u32, w!("Consolas"));
+        let ui_font = CreateFontW(-14, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI"));
         let status_hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("AudioRelayStatus"),
@@ -1198,10 +864,7 @@ pub fn run(app: Arc<App>) {
             WINDOW_EX_STYLE(0),
             w!("EDIT"),
             w!(""),
-            WS_CHILD
-                | WS_VISIBLE
-                | WS_VSCROLL
-                | WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32),
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32),
             0,
             0,
             740,
@@ -1212,12 +875,7 @@ pub fn run(app: Arc<App>) {
             None,
         )
         .unwrap_or_default();
-        SendMessageW(
-            status_edit,
-            WM_SETFONT,
-            Some(WPARAM(font.0 as usize)),
-            Some(LPARAM(1)),
-        );
+        SendMessageW(status_edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
         STATUS_EDIT.store(status_edit.0 as isize, Ordering::Relaxed);
         let copy_btn = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -1234,12 +892,7 @@ pub fn run(app: Arc<App>) {
             None,
         )
         .unwrap_or_default();
-        SendMessageW(
-            copy_btn,
-            WM_SETFONT,
-            Some(WPARAM(ui_font.0 as usize)),
-            Some(LPARAM(1)),
-        );
+        SendMessageW(copy_btn, WM_SETFONT, Some(WPARAM(ui_font.0 as usize)), Some(LPARAM(1)));
         STATUS_COPY.store(copy_btn.0 as isize, Ordering::Relaxed);
         let upd_btn = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -1256,12 +909,7 @@ pub fn run(app: Arc<App>) {
             None,
         )
         .unwrap_or_default();
-        SendMessageW(
-            upd_btn,
-            WM_SETFONT,
-            Some(WPARAM(ui_font.0 as usize)),
-            Some(LPARAM(1)),
-        );
+        SendMessageW(upd_btn, WM_SETFONT, Some(WPARAM(ui_font.0 as usize)), Some(LPARAM(1)));
         STATUS_UPDATE.store(upd_btn.0 as isize, Ordering::Relaxed);
         let rc_btn = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -1278,20 +926,10 @@ pub fn run(app: Arc<App>) {
             None,
         )
         .unwrap_or_default();
-        SendMessageW(
-            rc_btn,
-            WM_SETFONT,
-            Some(WPARAM(ui_font.0 as usize)),
-            Some(LPARAM(1)),
-        );
+        SendMessageW(rc_btn, WM_SETFONT, Some(WPARAM(ui_font.0 as usize)), Some(LPARAM(1)));
         STATUS_RECONF.store(rc_btn.0 as isize, Ordering::Relaxed);
 
-        let icons = [
-            make_icon(IconColor::Green),
-            make_icon(IconColor::Orange),
-            make_icon(IconColor::Red),
-            make_icon(IconColor::Grey),
-        ];
+        let icons = [make_icon(IconColor::Green), make_icon(IconColor::Orange), make_icon(IconColor::Red), make_icon(IconColor::Grey)];
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -1329,10 +967,7 @@ pub fn run(app: Arc<App>) {
         // After an update: the statistics window was open, reopen it there.
         let args: Vec<String> = std::env::args().collect();
         if let Some(i) = args.iter().position(|a| a == "--show-stats") {
-            let v: Vec<i32> = args
-                .get(i + 1)
-                .map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect())
-                .unwrap_or_default();
+            let v: Vec<i32> = args.get(i + 1).map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
             if v.len() == 4 {
                 let _ = SetWindowPos(status_hwnd, None, v[0], v[1], v[2], v[3], SWP_NOZORDER);
             }

@@ -21,16 +21,10 @@
 
 use crate::util::{log, wide};
 use windows::core::{Interface, PWSTR};
-use windows::Win32::Devices::FunctionDiscovery::{
-    PKEY_Device_DeviceDesc, PKEY_Device_FriendlyName,
-};
+use windows::Win32::Devices::FunctionDiscovery::{PKEY_Device_DeviceDesc, PKEY_Device_FriendlyName};
 use windows::Win32::Media::Audio::*;
-use windows::Win32::System::Com::StructuredStorage::{
-    PropVariantClear, PropVariantToStringAlloc, PROPVARIANT,
-};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ, STGM_READWRITE,
-};
+use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc, PROPVARIANT};
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ, STGM_READWRITE};
 use windows::Win32::System::Variant::VT_LPWSTR;
 use windows::Win32::UI::Shell::SHStrDupW;
 
@@ -84,38 +78,18 @@ pub fn classify(e: &Endpoint) -> Option<Role> {
     // The driver's interface name, in the last parentheses of the friendly
     // name ("Game (VB-Audio Virtual Cable A)"), survives a rename in the
     // Windows sound settings: check it first.
-    let iface = e
-        .name
-        .rfind('(')
-        .map(|i| e.name[i + 1..].trim_end_matches(')').trim().to_lowercase())
-        .unwrap_or_default();
+    let iface = e.name.rfind('(').map(|i| e.name[i + 1..].trim_end_matches(')').trim().to_lowercase()).unwrap_or_default();
     // The "In 16ch" variants share the interface name: leave them out.
     let multi = has("16ch") || has("in 16");
     if iface.starts_with("vb-audio") && !multi {
         let role = if iface.contains("hi-fi") {
-            Some(if e.render {
-                Role::GameAlt
-            } else {
-                Role::InternalAlt
-            })
+            Some(if e.render { Role::GameAlt } else { Role::InternalAlt })
         } else if iface.ends_with(" cable a") {
-            Some(if e.render {
-                Role::Game
-            } else {
-                Role::InternalA
-            })
+            Some(if e.render { Role::Game } else { Role::InternalA })
         } else if iface.ends_with(" cable b") {
-            Some(if e.render {
-                Role::Chat
-            } else {
-                Role::InternalB
-            })
+            Some(if e.render { Role::Chat } else { Role::InternalB })
         } else if iface == "vb-audio virtual cable" {
-            Some(if e.render {
-                Role::MicSink
-            } else {
-                Role::MicSource
-            })
+            Some(if e.render { Role::MicSink } else { Role::MicSource })
         } else {
             None
         };
@@ -130,9 +104,7 @@ pub fn classify(e: &Endpoint) -> Option<Role> {
             Some(Role::Game)
         } else if has("AudioRelay Chat") || has("CABLE-B Input") {
             Some(Role::Chat)
-        } else if has("AudioRelay interne (micro)")
-            || has("CABLE Input") && has("VB-Audio Virtual Cable")
-        {
+        } else if has("AudioRelay interne (micro)") || has("CABLE Input") && has("VB-Audio Virtual Cable") {
             Some(Role::MicSink)
         } else {
             None
@@ -163,15 +135,10 @@ unsafe fn pwstr_to_string(p: PWSTR) -> String {
     s
 }
 
-unsafe fn prop_string(
-    store: &windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore,
-    key: &windows::Win32::Foundation::PROPERTYKEY,
-) -> String {
+unsafe fn prop_string(store: &windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore, key: &windows::Win32::Foundation::PROPERTYKEY) -> String {
     match store.GetValue(key) {
         Ok(mut pv) => {
-            let s = PropVariantToStringAlloc(&pv)
-                .map(|p| pwstr_to_string(p))
-                .unwrap_or_default();
+            let s = PropVariantToStringAlloc(&pv).map(|p| pwstr_to_string(p)).unwrap_or_default();
             let _ = PropVariantClear(&mut pv);
             s
         }
@@ -185,26 +152,16 @@ pub fn list() -> Vec<Endpoint> {
     let Ok(en) = enumerator() else { return out };
     for (flow, render) in [(eRender, true), (eCapture, false)] {
         unsafe {
-            let Ok(col) = en.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else {
-                continue;
-            };
+            let Ok(col) = en.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else { continue };
             let n = col.GetCount().unwrap_or(0);
             for i in 0..n {
                 let Ok(dev) = col.Item(i) else { continue };
                 let id = dev.GetId().map(|p| pwstr_to_string(p)).unwrap_or_default();
                 let (name, desc) = match dev.OpenPropertyStore(STGM_READ) {
-                    Ok(st) => (
-                        prop_string(&st, &PKEY_Device_FriendlyName),
-                        prop_string(&st, &PKEY_Device_DeviceDesc),
-                    ),
+                    Ok(st) => (prop_string(&st, &PKEY_Device_FriendlyName), prop_string(&st, &PKEY_Device_DeviceDesc)),
                     Err(_) => Default::default(),
                 };
-                out.push(Endpoint {
-                    id,
-                    name,
-                    desc,
-                    render,
-                });
+                out.push(Endpoint { id, name, desc, render });
             }
         }
     }
@@ -213,24 +170,12 @@ pub fn list() -> Vec<Endpoint> {
 
 /// Virtual Audio Cable line number ("Line 2 (Virtual Audio Cable)" → 2).
 pub fn vac_line(e: &Endpoint) -> Option<u32> {
-    let iface = e
-        .name
-        .rfind('(')
-        .map(|i| e.name[i + 1..].trim_end_matches(')').trim().to_lowercase())
-        .unwrap_or_default();
+    let iface = e.name.rfind('(').map(|i| e.name[i + 1..].trim_end_matches(')').trim().to_lowercase()).unwrap_or_default();
     if !iface.contains("virtual audio cable") {
         return None;
     }
-    let src = if e.desc.is_empty() {
-        e.name.as_str()
-    } else {
-        e.desc.as_str()
-    };
-    let digits: String = src
-        .chars()
-        .skip_while(|c| !c.is_ascii_digit())
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
+    let src = if e.desc.is_empty() { e.name.as_str() } else { e.desc.as_str() };
+    let digits: String = src.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
     digits.parse().ok().or(Some(1))
 }
 
@@ -270,16 +215,8 @@ pub struct Layout {
 pub fn layout_from(eps: &[Endpoint]) -> Option<Layout> {
     let find = |r: Role| eps.iter().find(|e| classify(e) == Some(r)).cloned();
     let vb_mic = (find(Role::MicSink), find(Role::MicSource));
-    let line = |n: u32, render: bool| {
-        eps.iter()
-            .find(|e| e.render == render && vac_line(e) == Some(n))
-            .cloned()
-    };
-    let mut lines: Vec<u32> = eps
-        .iter()
-        .filter(|e| e.render)
-        .filter_map(vac_line)
-        .collect();
+    let line = |n: u32, render: bool| eps.iter().find(|e| e.render == render && vac_line(e) == Some(n)).cloned();
+    let mut lines: Vec<u32> = eps.iter().filter(|e| e.render).filter_map(vac_line).collect();
     lines.sort_unstable();
     lines.dedup();
     if let Some(&first) = lines.first() {
@@ -334,25 +271,14 @@ impl Layout {
             CableKind::Vac => format!(
                 "Virtual Audio Cable, {} ligne(s){}{}",
                 self.vac_lines,
-                if self.chat.is_none() {
-                    ", Chat mélangé dans Game"
-                } else {
-                    ""
-                },
+                if self.chat.is_none() { ", Chat mélangé dans Game" } else { "" },
                 match &self.mic_source {
                     Some(m) if vac_line(m).is_none() => ", micro sur VB-CABLE",
                     Some(_) => "",
                     None => ", pas de micro virtuel",
                 }
             ),
-            CableKind::Vb => format!(
-                "VB-Audio{}",
-                if self.chat.is_none() {
-                    ", Chat mélangé dans Game"
-                } else {
-                    ""
-                }
-            ),
+            CableKind::Vb => format!("VB-Audio{}", if self.chat.is_none() { ", Chat mélangé dans Game" } else { "" }),
         }
     }
 }
@@ -360,6 +286,7 @@ impl Layout {
 pub fn find(role: Role) -> Option<Endpoint> {
     list().into_iter().find(|e| classify(e) == Some(role))
 }
+
 
 /// A headset plugged straight into this PC (passthrough / local mode).
 #[derive(Debug, Clone)]
@@ -373,39 +300,23 @@ pub struct LocalHeadset {
 /// Picks the local headset among `eps`: endpoints whose name contains one of
 /// the comma-separated `filter` words (default "arctis"), never a VB cable.
 pub fn pick_local(eps: &[Endpoint], filter: &str) -> Option<LocalHeadset> {
-    let words: Vec<String> = filter
-        .split(',')
-        .map(|w| w.trim().to_lowercase())
-        .filter(|w| !w.is_empty())
-        .collect();
+    let words: Vec<String> = filter.split(',').map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect();
     let matches = |e: &Endpoint| {
         let n = format!("{} | {}", e.desc, e.name).to_lowercase();
-        classify(e).is_none()
-            && !n.contains("vb-audio")
-            && words.iter().any(|w| n.contains(w.as_str()))
+        classify(e).is_none() && !n.contains("vb-audio") && words.iter().any(|w| n.contains(w.as_str()))
     };
     let lower = |e: &Endpoint| format!("{} | {}", e.desc, e.name).to_lowercase();
     let outs: Vec<&Endpoint> = eps.iter().filter(|e| e.render && matches(e)).collect();
     let ins: Vec<&Endpoint> = eps.iter().filter(|e| !e.render && matches(e)).collect();
-    let chat = outs
-        .iter()
-        .find(|e| lower(e).contains("chat"))
-        .map(|e| (*e).clone());
+    let chat = outs.iter().find(|e| lower(e).contains("chat")).map(|e| (*e).clone());
     let game = outs
         .iter()
         .find(|e| lower(e).contains("game"))
-        .or_else(|| {
-            outs.iter()
-                .find(|e| Some(&e.id) != chat.as_ref().map(|c| &c.id))
-        })
+        .or_else(|| outs.iter().find(|e| Some(&e.id) != chat.as_ref().map(|c| &c.id)))
         .or(outs.first())
         .map(|e| (*e).clone())?;
     let chat = chat.filter(|c| c.id != game.id);
-    Some(LocalHeadset {
-        game,
-        chat,
-        mic: ins.first().map(|e| (*e).clone()),
-    })
+    Some(LocalHeadset { game, chat, mic: ins.first().map(|e| (*e).clone()) })
 }
 
 pub fn find_local(filter: &str) -> Option<LocalHeadset> {
@@ -428,24 +339,14 @@ pub struct Missing {
 /// What is missing for a working setup.
 pub fn missing() -> Missing {
     match layout() {
-        Some(l) => Missing {
-            vbcable: l.mic_sink.is_none() || l.mic_source.is_none(),
-            game: false,
-        },
-        None => Missing {
-            vbcable: find(Role::MicSink).is_none() || find(Role::MicSource).is_none(),
-            game: true,
-        },
+        Some(l) => Missing { vbcable: l.mic_sink.is_none() || l.mic_source.is_none(), game: false },
+        None => Missing { vbcable: find(Role::MicSink).is_none() || find(Role::MicSource).is_none(), game: true },
     }
 }
 
 /// Short device name as Windows lists it ("CABLE-A Input").
 fn short(e: &Endpoint) -> String {
-    if e.desc.is_empty() {
-        e.name.clone()
-    } else {
-        e.desc.clone()
-    }
+    if e.desc.is_empty() { e.name.clone() } else { e.desc.clone() }
 }
 
 /// What to pick in Windows and Discord, with the names as this PC shows them.
@@ -457,27 +358,15 @@ pub struct Plan {
 
 pub fn plan() -> Plan {
     match layout() {
-        Some(l) => Plan {
-            discord_out: l.chat.clone().or_else(|| Some(l.game.clone())),
-            windows_out: Some(l.game),
-            windows_in: l.mic_source,
-        },
-        None => Plan {
-            windows_out: None,
-            windows_in: find(Role::MicSource),
-            discord_out: None,
-        },
+        Some(l) => Plan { discord_out: l.chat.clone().or_else(|| Some(l.game.clone())), windows_out: Some(l.game), windows_in: l.mic_source },
+        None => Plan { windows_out: None, windows_in: find(Role::MicSource), discord_out: None },
     }
 }
 
 /// The 4-line table shown to the user.
 pub fn setup_table() -> String {
     let p = plan();
-    let n = |e: &Option<Endpoint>| {
-        e.as_ref()
-            .map(short)
-            .unwrap_or_else(|| "(pilote manquant)".into())
-    };
+    let n = |e: &Option<Endpoint>| e.as_ref().map(short).unwrap_or_else(|| "(pilote manquant)".into());
     // Same device for every role: Discord can stay on « Par défaut ».
     let same = p.discord_out.as_ref().map(|e| &e.id) == p.windows_out.as_ref().map(|e| &e.id);
     if same {
@@ -511,10 +400,7 @@ pub fn set_windows_defaults() -> bool {
     if let Some(m) = &p.windows_in {
         ok &= set_default(&m.id, &[eConsole, eMultimedia, eCommunications]);
     }
-    log(&format!(
-        "Windows default devices set: {}",
-        if ok { "ok" } else { "partly failed" }
-    ));
+    log(&format!("Windows default devices set: {}", if ok { "ok" } else { "partly failed" }));
     ok
 }
 
@@ -526,28 +412,13 @@ pub fn wrong_defaults() -> Vec<&'static str> {
     let Ok(en) = enumerator() else { return out };
     let checks: [(EDataFlow, ERole, &Option<Endpoint>, &'static str); 4] = [
         (eRender, eConsole, &p.windows_out, "sortie"),
-        (
-            eRender,
-            eCommunications,
-            &p.discord_out,
-            "sortie communication",
-        ),
+        (eRender, eCommunications, &p.discord_out, "sortie communication"),
         (eCapture, eConsole, &p.windows_in, "entrée"),
-        (
-            eCapture,
-            eCommunications,
-            &p.windows_in,
-            "entrée communication",
-        ),
+        (eCapture, eCommunications, &p.windows_in, "entrée communication"),
     ];
     for (flow, role, want, label) in checks {
         let Some(want) = want else { continue };
-        let cur = unsafe {
-            en.GetDefaultAudioEndpoint(flow, role)
-                .and_then(|d| d.GetId())
-                .map(|p| pwstr_to_string(p))
-        }
-        .unwrap_or_default();
+        let cur = unsafe { en.GetDefaultAudioEndpoint(flow, role).and_then(|d| d.GetId()).map(|p| pwstr_to_string(p)) }.unwrap_or_default();
         if cur != want.id {
             out.push(label);
         }
@@ -625,23 +496,11 @@ pub fn vac_names(l: &Layout, eps: &[Endpoint]) -> Vec<(String, String)> {
     for e in eps {
         let Some(n) = vac_line(e) else { continue };
         let role = if Some(n) == game {
-            if e.render {
-                "Game"
-            } else {
-                "interne Game"
-            }
+            if e.render { "Game" } else { "interne Game" }
         } else if Some(n) == chat {
-            if e.render {
-                "Chat"
-            } else {
-                "interne Chat"
-            }
+            if e.render { "Chat" } else { "interne Chat" }
         } else if Some(n) == mic {
-            if e.render {
-                "interne micro"
-            } else {
-                "Micro"
-            }
+            if e.render { "interne micro" } else { "Micro" }
         } else {
             continue;
         };
@@ -685,9 +544,7 @@ fn rename(id: &str, name: &str) -> windows::core::Result<()> {
         let s = SHStrDupW(&wide(name))?;
         (*pv.Anonymous.Anonymous).vt = VT_LPWSTR;
         (*pv.Anonymous.Anonymous).Anonymous.pwszVal = s;
-        let r = store
-            .SetValue(&PKEY_Device_DeviceDesc, &pv)
-            .and_then(|_| store.Commit());
+        let r = store.SetValue(&PKEY_Device_DeviceDesc, &pv).and_then(|_| store.Commit());
         let _ = PropVariantClear(&mut pv);
         r
     }
@@ -703,145 +560,30 @@ mod tests {
     use super::*;
 
     fn ep(name: &str, desc: &str, render: bool) -> Endpoint {
-        Endpoint {
-            id: String::new(),
-            name: name.into(),
-            desc: desc.into(),
-            render,
-        }
+        Endpoint { id: String::new(), name: name.into(), desc: desc.into(), render }
     }
 
     #[test]
     fn classifies_vb_cables() {
-        assert_eq!(
-            classify(&ep(
-                "CABLE-A Input (VB-Audio Cable A)",
-                "CABLE-A Input",
-                true
-            )),
-            Some(Role::Game)
-        );
-        assert_eq!(
-            classify(&ep(
-                "CABLE-B Input (VB-Audio Cable B)",
-                "CABLE-B Input",
-                true
-            )),
-            Some(Role::Chat)
-        );
-        assert_eq!(
-            classify(&ep(
-                "CABLE Input (VB-Audio Virtual Cable)",
-                "CABLE Input",
-                true
-            )),
-            Some(Role::MicSink)
-        );
-        assert_eq!(
-            classify(&ep(
-                "CABLE Output (VB-Audio Virtual Cable)",
-                "CABLE Output",
-                false
-            )),
-            Some(Role::MicSource)
-        );
-        assert_eq!(
-            classify(&ep(
-                "AudioRelay Game (VB-Audio Cable A)",
-                "AudioRelay Game",
-                true
-            )),
-            Some(Role::Game)
-        );
-        assert_eq!(
-            classify(&ep(
-                "AudioRelay Mic (VB-Audio Virtual Cable)",
-                "AudioRelay Mic",
-                false
-            )),
-            Some(Role::MicSource)
-        );
-        assert_eq!(
-            classify(&ep("Speakers (Realtek(R) Audio)", "Speakers", true)),
-            None
-        );
-        assert_eq!(
-            classify(&ep(
-                "Hi-Fi Cable Input (VB-Audio Hi-Fi Cable)",
-                "Hi-Fi Cable Input",
-                true
-            )),
-            Some(Role::GameAlt)
-        );
-        assert_eq!(
-            classify(&ep(
-                "Hi-Fi Cable Output (VB-Audio Hi-Fi Cable)",
-                "Hi-Fi Cable Output",
-                false
-            )),
-            Some(Role::InternalAlt)
-        );
-        assert_eq!(
-            classify(&ep(
-                "AudioRelay Game (VB-Audio Hi-Fi Cable)",
-                "AudioRelay Game",
-                true
-            )),
-            Some(Role::GameAlt)
-        );
+        assert_eq!(classify(&ep("CABLE-A Input (VB-Audio Cable A)", "CABLE-A Input", true)), Some(Role::Game));
+        assert_eq!(classify(&ep("CABLE-B Input (VB-Audio Cable B)", "CABLE-B Input", true)), Some(Role::Chat));
+        assert_eq!(classify(&ep("CABLE Input (VB-Audio Virtual Cable)", "CABLE Input", true)), Some(Role::MicSink));
+        assert_eq!(classify(&ep("CABLE Output (VB-Audio Virtual Cable)", "CABLE Output", false)), Some(Role::MicSource));
+        assert_eq!(classify(&ep("AudioRelay Game (VB-Audio Cable A)", "AudioRelay Game", true)), Some(Role::Game));
+        assert_eq!(classify(&ep("AudioRelay Mic (VB-Audio Virtual Cable)", "AudioRelay Mic", false)), Some(Role::MicSource));
+        assert_eq!(classify(&ep("Speakers (Realtek(R) Audio)", "Speakers", true)), None);
+        assert_eq!(classify(&ep("Hi-Fi Cable Input (VB-Audio Hi-Fi Cable)", "Hi-Fi Cable Input", true)), Some(Role::GameAlt));
+        assert_eq!(classify(&ep("Hi-Fi Cable Output (VB-Audio Hi-Fi Cable)", "Hi-Fi Cable Output", false)), Some(Role::InternalAlt));
+        assert_eq!(classify(&ep("AudioRelay Game (VB-Audio Hi-Fi Cable)", "AudioRelay Game", true)), Some(Role::GameAlt));
         // Renamed by hand in the Windows sound settings.
-        assert_eq!(
-            classify(&ep("Game (VB-Audio Virtual Cable A)", "Game", true)),
-            Some(Role::Game)
-        );
-        assert_eq!(
-            classify(&ep("Discord (VB-Audio Virtual Cable B)", "Discord", true)),
-            Some(Role::Chat)
-        );
-        assert_eq!(
-            classify(&ep("Truc (VB-Audio Virtual Cable B)", "Truc", false)),
-            Some(Role::InternalB)
-        );
-        assert_eq!(
-            classify(&ep(
-                "Micro casque (VB-Audio Virtual Cable)",
-                "Micro casque",
-                false
-            )),
-            Some(Role::MicSource)
-        );
-        assert_eq!(
-            classify(&ep(
-                "Haut-parleurs (VB-Audio Virtual Cable)",
-                "Haut-parleurs",
-                true
-            )),
-            Some(Role::MicSink)
-        );
-        assert_eq!(
-            classify(&ep(
-                "CABLE In 16ch (VB-Audio Virtual Cable)",
-                "CABLE In 16ch",
-                true
-            )),
-            None
-        );
-        assert_eq!(
-            classify(&ep(
-                "CABLE-A In 16ch (VB-Audio Virtual Cable A)",
-                "CABLE-A In 16ch",
-                true
-            )),
-            None
-        );
-        assert_eq!(
-            classify(&ep(
-                "CABLE-B In 16ch (VB-Audio Virtual Cable B)",
-                "CABLE-B In 16ch",
-                true
-            )),
-            None
-        );
+        assert_eq!(classify(&ep("Game (VB-Audio Virtual Cable A)", "Game", true)), Some(Role::Game));
+        assert_eq!(classify(&ep("Discord (VB-Audio Virtual Cable B)", "Discord", true)), Some(Role::Chat));
+        assert_eq!(classify(&ep("Truc (VB-Audio Virtual Cable B)", "Truc", false)), Some(Role::InternalB));
+        assert_eq!(classify(&ep("Micro casque (VB-Audio Virtual Cable)", "Micro casque", false)), Some(Role::MicSource));
+        assert_eq!(classify(&ep("Haut-parleurs (VB-Audio Virtual Cable)", "Haut-parleurs", true)), Some(Role::MicSink));
+        assert_eq!(classify(&ep("CABLE In 16ch (VB-Audio Virtual Cable)", "CABLE In 16ch", true)), None);
+        assert_eq!(classify(&ep("CABLE-A In 16ch (VB-Audio Virtual Cable A)", "CABLE-A In 16ch", true)), None);
+        assert_eq!(classify(&ep("CABLE-B In 16ch (VB-Audio Virtual Cable B)", "CABLE-B In 16ch", true)), None);
     }
 
     fn ids(mut v: Vec<Endpoint>) -> Vec<Endpoint> {
@@ -855,26 +597,9 @@ mod tests {
     fn picks_vac_layout() {
         let vb = vec![
             ep("CABLE Input (VB-Audio Virtual Cable)", "CABLE Input", true),
-            ep(
-                "CABLE Output (VB-Audio Virtual Cable)",
-                "CABLE Output",
-                false,
-            ),
+            ep("CABLE Output (VB-Audio Virtual Cable)", "CABLE Output", false),
         ];
-        let vac = |n: u32| {
-            vec![
-                ep(
-                    &format!("Line {n} (Virtual Audio Cable)"),
-                    &format!("Line {n}"),
-                    true,
-                ),
-                ep(
-                    &format!("Line {n} (Virtual Audio Cable)"),
-                    &format!("Line {n}"),
-                    false,
-                ),
-            ]
-        };
+        let vac = |n: u32| vec![ep(&format!("Line {n} (Virtual Audio Cable)"), &format!("Line {n}"), true), ep(&format!("Line {n} (Virtual Audio Cable)"), &format!("Line {n}"), false)];
         // One line (trial / Lite) + VB-CABLE: Game+Chat on Line 1, mic on VB.
         let l = layout_from(&ids([vb.clone(), vac(1)].concat())).unwrap();
         assert_eq!(l.kind, CableKind::Vac);
@@ -904,19 +629,13 @@ mod tests {
         assert_eq!(l.kind, CableKind::Vb);
         assert_eq!(l.chat.unwrap().id, "1");
         assert!(layout_from(&vb).is_none());
-        assert_eq!(
-            classify(&ep("Line 1 (Virtual Audio Cable)", "Line 1", true)),
-            None
-        );
+        assert_eq!(classify(&ep("Line 1 (Virtual Audio Cable)", "Line 1", true)), None);
     }
 
     #[test]
     fn vac_names_keep_the_line_number() {
         let vac = |_n: u32, desc: &str| {
-            vec![
-                ep(&format!("{desc} (Virtual Audio Cable)"), desc, true),
-                ep(&format!("{desc} (Virtual Audio Cable)"), desc, false),
-            ]
+            vec![ep(&format!("{desc} (Virtual Audio Cable)"), desc, true), ep(&format!("{desc} (Virtual Audio Cable)"), desc, false)]
         };
         let eps = ids([vac(1, "Line 1"), vac(2, "Line 2"), vac(3, "Line 3")].concat());
         let l = layout_from(&eps).unwrap();
@@ -928,16 +647,8 @@ mod tests {
         let renamed: Vec<Endpoint> = eps
             .iter()
             .map(|e| {
-                let n = names
-                    .iter()
-                    .find(|(id, _)| *id == e.id)
-                    .map(|(_, n)| n.clone())
-                    .unwrap_or(e.desc.clone());
-                Endpoint {
-                    name: format!("{n} (Virtual Audio Cable)"),
-                    desc: n,
-                    ..e.clone()
-                }
+                let n = names.iter().find(|(id, _)| *id == e.id).map(|(_, n)| n.clone()).unwrap_or(e.desc.clone());
+                Endpoint { name: format!("{n} (Virtual Audio Cable)"), desc: n, ..e.clone() }
             })
             .collect();
         let l2 = layout_from(&renamed).unwrap();
@@ -952,21 +663,9 @@ mod tests {
         let mut eps = vec![
             ep("CABLE-A Input (VB-Audio Cable A)", "CABLE-A Input", true),
             ep("Haut-parleurs (Realtek(R) Audio)", "Haut-parleurs", true),
-            ep(
-                "Casque pour communication (SteelSeries Arctis 7 Chat)",
-                "Casque pour communication",
-                true,
-            ),
-            ep(
-                "Haut-parleurs (SteelSeries Arctis 7 Game)",
-                "Haut-parleurs",
-                true,
-            ),
-            ep(
-                "Microphone (SteelSeries Arctis 7 Chat)",
-                "Microphone",
-                false,
-            ),
+            ep("Casque pour communication (SteelSeries Arctis 7 Chat)", "Casque pour communication", true),
+            ep("Haut-parleurs (SteelSeries Arctis 7 Game)", "Haut-parleurs", true),
+            ep("Microphone (SteelSeries Arctis 7 Chat)", "Microphone", false),
         ];
         for (i, e) in eps.iter_mut().enumerate() {
             e.id = i.to_string();

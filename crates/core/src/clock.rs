@@ -34,11 +34,7 @@ impl Default for ClockSync {
 
 impl ClockSync {
     pub fn new() -> Self {
-        ClockSync {
-            samples: [None; WINDOW],
-            next: 0,
-            best: None,
-        }
+        ClockSync { samples: [None; WINDOW], next: 0, best: None }
     }
 
     pub fn reset(&mut self) {

@@ -10,12 +10,7 @@ use std::time::Duration;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let arg = |name: &str| {
-        args.iter()
-            .position(|a| a == name)
-            .and_then(|i| args.get(i + 1))
-            .and_then(|v| v.parse::<u32>().ok())
-    };
+    let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<u32>().ok());
     let port = arg("--port").unwrap_or(proto::DEFAULT_PORT as u32) as u16;
     // A typical AAudio low-latency burst at 48 kHz (2 ms), two of them queued.
     let burst = arg("--burst").unwrap_or(96) as usize;
@@ -50,13 +45,7 @@ fn main() {
         } else if now - next > 50_000 {
             next = now;
         }
-        r.render(
-            &mut out,
-            2,
-            burst,
-            OutputLatency::Fixed(queued_us),
-            &mut |_| 0,
-        );
+        r.render(&mut out, 2, burst, OutputLatency::Fixed(queued_us), &mut |_| 0);
         if now - last_status > 5_000_000 {
             last_status = now;
             eprintln!("{}", engine.status_text());

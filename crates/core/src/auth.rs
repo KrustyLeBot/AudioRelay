@@ -18,11 +18,7 @@ pub fn derive_key(password: &str) -> Key {
         .finalize()
         .into();
     for _ in 0..10_000 {
-        h = Sha256::new()
-            .chain_update(h)
-            .chain_update(password.as_bytes())
-            .finalize()
-            .into();
+        h = Sha256::new().chain_update(h).chain_update(password.as_bytes()).finalize().into();
     }
     h
 }
@@ -41,28 +37,14 @@ pub fn hmac(key: &Key, parts: &[&[u8]]) -> [u8; MAC_LEN] {
         inner.update(p);
     }
     let inner = inner.finalize();
-    Sha256::new()
-        .chain_update(opad)
-        .chain_update(inner)
-        .finalize()
-        .into()
+    Sha256::new().chain_update(opad).chain_update(inner).finalize().into()
 }
 
-pub fn client_mac(
-    key: &Key,
-    nonce_c: &[u8; NONCE_LEN],
-    nonce_s: &[u8; NONCE_LEN],
-    client_id: u64,
-) -> [u8; MAC_LEN] {
+pub fn client_mac(key: &Key, nonce_c: &[u8; NONCE_LEN], nonce_s: &[u8; NONCE_LEN], client_id: u64) -> [u8; MAC_LEN] {
     hmac(key, &[b"c", nonce_c, nonce_s, &client_id.to_le_bytes()])
 }
 
-pub fn server_mac(
-    key: &Key,
-    nonce_s: &[u8; NONCE_LEN],
-    nonce_c: &[u8; NONCE_LEN],
-    session: u32,
-) -> [u8; MAC_LEN] {
+pub fn server_mac(key: &Key, nonce_s: &[u8; NONCE_LEN], nonce_c: &[u8; NONCE_LEN], session: u32) -> [u8; MAC_LEN] {
     hmac(key, &[b"s", nonce_s, nonce_c, &session.to_le_bytes()])
 }
 
@@ -103,10 +85,7 @@ mod tests {
         key[..4].copy_from_slice(b"Jefe");
         let mac = hmac(&key, &[b"what do ya want ", b"for nothing?"]);
         let hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(
-            hex,
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-        );
+        assert_eq!(hex, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
     }
 
     #[test]
@@ -115,10 +94,7 @@ mod tests {
         let a = client_mac(&k, &[1; 16], &[2; 16], 5);
         assert!(mac_eq(&a, &client_mac(&k, &[1; 16], &[2; 16], 5)));
         assert!(!mac_eq(&a, &client_mac(&k, &[1; 16], &[3; 16], 5)));
-        assert!(!mac_eq(
-            &a,
-            &client_mac(&derive_key("other"), &[1; 16], &[2; 16], 5)
-        ));
+        assert!(!mac_eq(&a, &client_mac(&derive_key("other"), &[1; 16], &[2; 16], 5)));
         assert_ne!(a, server_mac(&k, &[1; 16], &[2; 16], 5));
     }
 

@@ -36,21 +36,10 @@ pub struct Consumer {
 
 pub fn channel(capacity: usize) -> (Producer, Consumer) {
     let slots = (0..capacity)
-        .map(|_| {
-            UnsafeCell::new(Datagram {
-                len: 0,
-                arrival: 0,
-                tag: 0,
-                data: [0; SLOT_BYTES],
-            })
-        })
+        .map(|_| UnsafeCell::new(Datagram { len: 0, arrival: 0, tag: 0, data: [0; SLOT_BYTES] }))
         .collect::<Vec<_>>()
         .into_boxed_slice();
-    let q = Arc::new(Inner {
-        slots,
-        head: AtomicUsize::new(0),
-        tail: AtomicUsize::new(0),
-    });
+    let q = Arc::new(Inner { slots, head: AtomicUsize::new(0), tail: AtomicUsize::new(0) });
     (Producer { q: q.clone() }, Consumer { q })
 }
 
