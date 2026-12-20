@@ -1,0 +1,13 @@
+[package]
+name = "audiorelay-win"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "AudioRelay client for Windows"
+
+[[bin]]
+name = "AudioRelay"
+path = "src/main.rs"
+
+[dependencies]
+audiorelay-core = { path = "../core" }

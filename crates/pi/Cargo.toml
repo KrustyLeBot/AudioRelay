@@ -1,0 +1,17 @@
+[package]
+name = "audiorelay-pi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "AudioRelay server for the Raspberry Pi"
+
+[[bin]]
+name = "audiorelay"
+path = "src/main.rs"
+
+[dependencies]
+audiorelay-core = { path = "../core" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+mdns-sd = "0.23"
