@@ -453,7 +453,7 @@ impl LagJob {
         // Index in b of the same timestamp.
         let jb = self.b.len() as f64 - (self.b_end as f64 - seg_ts) * fr;
         let base = jb.round() as isize;
-        let (lag, c) = audiorelay_core::lag::find_lag(&self.a[s..s + Self::WINDOW], &self.b, base, -240..=1920)?;
+        let (lag, c) = audiorelay_core::lag::find_lag(&self.a[s..s + Self::WINDOW], &self.b, base, -480..=1920)?;
         let frames = (base + lag) as f64 - jb;
         Some(((frames / fr) as i64, c))
     }
@@ -512,7 +512,11 @@ unsafe fn drain(lb: &Loopback, ring: &mut Ring, mono: bool) -> windows::core::Re
         total += frames;
         let frames = frames as usize;
         let silent = flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null();
-        let ts = if qpc > 0 { qpc / 10 } else { now_us() };
+        // The first frame was captured at least `frames` ago. Some drivers
+        // (Virtual Audio Cable's loopback) report a time in the future, which
+        // made every latency figure wrong: never trust a later time.
+        let latest = now_us().saturating_sub(frames as u64 * 1_000_000 / RATE as u64);
+        let ts = if qpc > 0 { (qpc / 10).min(latest) } else { latest };
         // Timestamp of the ring head, derived from this packet's timestamp.
         let before = ring.frames() as u64;
         ring.head_ts = ts.saturating_sub(before * 1_000_000 / RATE as u64);
@@ -703,7 +707,9 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
             if let Ok(r) = res_rx.try_recv() {
                 job_busy = false;
                 if let Some((lag, corr)) = r {
-                    if corr > 0.8 && (0..40_000).contains(&lag) {
+                    // A negative delay means the loopback time was late: the
+                    // cable side is then simply faster.
+                    if corr > 0.8 && (-10_000..40_000).contains(&lag) {
                         lags.push_back(lag);
                         if lags.len() > 9 {
                             lags.pop_front();
@@ -729,7 +735,7 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
             // Pick the path: the cable costs its delay plus its blocks, the
             // loopback costs its (10 ms) blocks. 1 ms of hysteresis.
             if let (Some(d), true) = (vb_delay, cb_chunk_us > 0) {
-                let cable_cost = d + cb_chunk_us;
+                let cable_cost = d.max(0) + cb_chunk_us;
                 let want = if use_cable { cable_cost < lb_chunk_us + 1_000 } else { cable_cost + 1_000 < lb_chunk_us };
                 if want != use_cable {
                     use_cable = want;
@@ -748,7 +754,7 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
             let (game_ring, chat_ring, shift) = if use_cable {
                 lb_game.clear();
                 lb_chat.clear();
-                (&mut cb_game, &mut cb_chat, vb_delay.unwrap_or(0) as u64)
+                (&mut cb_game, &mut cb_chat, vb_delay.unwrap_or(0).max(0) as u64)
             } else {
                 cb_game.clear();
                 cb_chat.clear();

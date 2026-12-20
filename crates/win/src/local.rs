@@ -466,7 +466,8 @@ pub fn local_thread(sh: Arc<Shared>, mut audio: spsc::Consumer, mut mic: spsc::P
                         break 'run Some(e);
                     }
                     let silent = flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null();
-                    let ts = if qpc > 0 { qpc / 10 } else { now_us() };
+                    let latest = now_us().saturating_sub(frames as u64 * 1_000_000 / RATE as u64);
+                    let ts = if qpc > 0 { (qpc / 10).min(latest) } else { latest };
                     mic_ts = ts.saturating_sub(mic_ring.len() as u64 * 1_000_000 / RATE as u64);
                     for f in 0..frames as usize {
                         // First channel only: a headset mic is mono.

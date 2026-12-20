@@ -260,7 +260,7 @@ fn status_text(app: &App) -> String {
         t += &format!("  Latence micro : {}  (casque → micro virtuel Windows, sans Discord)\r\n", ms(a.mic_latency_us));
     }
     if a.capture_chunk_us > 0 {
-        t += &format!("  Blocs de capture Windows : {}\r\n", ms(a.capture_chunk_us));
+        t += &format!("  Blocs de capture : {}  (taille des morceaux de son que Windows donne à AudioRelay)\r\n", ms(a.capture_chunk_us));
     }
     if !a.cables.is_empty() {
         t += &format!("  Câbles : {}\r\n", a.cables);
