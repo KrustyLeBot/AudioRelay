@@ -63,7 +63,7 @@ pub struct Shared {
     /// exclusive mode silences the cable for the apps playing into it.
     pub cable_capture: AtomicBool,
     /// Run the Game/Chat cables at the smallest engine period
-    /// (`low_latency_cables = 1`). Off by default (see open_keepalive).
+    /// (`low_latency_cables`, on by default; see open_keepalive).
     pub low_latency_cables: AtomicBool,
 }
 
@@ -207,9 +207,10 @@ struct Loopback {
 
 unsafe fn open_keepalive(dev: &IMMDevice, low_latency: bool) -> (Option<IAudioClient>, u32, bool) {
     // IAudioClient3: ask the engine for its minimum period. All streams on
-    // the endpoint, including the game's, then run at that period. Off by
-    // default: VB-Cable loses data at 128 frames (pull loss) and goes silent
-    // with small cable latencies, while loopback blocks stay at 10 ms.
+    // the endpoint, including the game's, then run at that period. Measured
+    // on a real PC: ~20 ms less from the game to the loopback. VB-Cable goes
+    // silent with it at a 3x256 cable latency (3x512 is fine);
+    // low_latency_cables = 0 turns it off.
     if !low_latency {
     } else if let Ok(c3) = dev.Activate::<IAudioClient3>(CLSCTX_ALL, None) {
         if let Ok(mix) = c3.GetMixFormat() {
