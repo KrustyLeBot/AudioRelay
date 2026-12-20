@@ -63,6 +63,10 @@ pub struct Link {
     pub paused: AtomicBool,
     /// Windows capture latency estimate (µs), reported to the Pi.
     pub capture_us: AtomicU32,
+    /// Clock offset receiver − PC (µs) and whether it is known, for
+    /// dating the microphone packets.
+    pub offset_us: std::sync::atomic::AtomicI64,
+    pub offset_valid: AtomicBool,
 }
 
 fn pack(a: SocketAddrV4) -> u64 {
@@ -87,6 +91,8 @@ impl Link {
             key_generation: AtomicU32::new(0),
             paused: AtomicBool::new(false),
             capture_us: AtomicU32::new(0),
+            offset_us: std::sync::atomic::AtomicI64::new(0),
+            offset_valid: AtomicBool::new(false),
         })
     }
 
@@ -222,6 +228,7 @@ pub fn run(
             State::Connected { .. } if t - last_rx > SILENCE_TIMEOUT_US => {
                 link.set_connected(None, 0, 0);
                 clock.reset();
+                link.offset_valid.store(false, Ordering::Relaxed);
                 discover(true);
                 retry_at = t;
                 set_state(State::Searching, &mut state, handler);
@@ -288,6 +295,7 @@ pub fn run(
                     if state.is_connected() {
                         link.set_connected(None, 0, 0);
                         clock.reset();
+                        link.offset_valid.store(false, Ordering::Relaxed);
                         retry_at = arrival;
                         set_state(State::Searching, &mut state, handler);
                     }
@@ -325,6 +333,7 @@ pub fn run(
                 }
                 session = h.session;
                 clock.reset();
+                link.offset_valid.store(false, Ordering::Relaxed);
                 link.set_connected(Some(from), session, w.frames_per_packet as u32);
                 last_rx = arrival;
                 last_send = 0; // ping right away
@@ -334,6 +343,10 @@ pub fn run(
             Some(Kind::Pong) if h.session == session => {
                 let Ok(p) = proto::read_pong(&mut r) else { continue };
                 clock.add(p.t1, p.t2, p.t3, arrival);
+                if let Some(o) = clock.offset() {
+                    link.offset_us.store(o, Ordering::Relaxed);
+                    link.offset_valid.store(true, Ordering::Relaxed);
+                }
                 last_rx = arrival;
             }
             Some(Kind::Mic) if h.session == session => {

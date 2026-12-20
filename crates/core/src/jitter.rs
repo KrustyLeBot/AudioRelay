@@ -10,8 +10,10 @@
 //!
 //! Control loop (every quarter of a second):
 //! * the smallest `fill` seen right after each read is compared with a safety
-//!   `margin`. Too much audio queued: drop a frame now and then. Too little:
-//!   repeat a frame. This one mechanism both shrinks the buffer when the
+//!   `margin`. Too much audio queued: play slightly faster (0.4–1 %) until the
+//!   excess is gone. Too little: slightly slower. The read position is
+//!   fractional and samples are linearly interpolated, so the correction is a
+//!   tiny pitch change instead of the clicks of dropped/repeated samples. This one mechanism both shrinks the buffer when the
 //!   network is calm and compensates the clock drift between the sender's
 //!   sound card and ours (a faster sender makes `fill` grow, so we drop).
 //! * `margin` grows quickly when the buffer runs dry or packets arrive too
@@ -45,7 +47,7 @@ impl JitterConfig {
             sample_rate,
             slots: (sample_rate as usize / 4 / frames_per_packet).clamp(16, 256),
             min_margin_frames: us(min_margin_us),
-            max_margin_frames: us(60_000),
+            max_margin_frames: us(40_000),
         }
     }
 }
@@ -107,6 +109,10 @@ pub struct JitterBuffer {
     window_bad: bool,
     quiet_frames: i64,
     pending: i64,
+    /// Fractional part of the read position (Q16).
+    frac: u32,
+    /// Accumulated rate correction (Q16 frames) not yet counted in `pending`.
+    slip: i64,
     dry_frames: i64,
     in_dry: bool,
 
@@ -119,6 +125,10 @@ pub struct JitterBuffer {
 
 const FADE_IN: i32 = 64;
 const Q15: i32 = 1 << 15;
+const ONE: u32 = 1 << 16;
+/// Rate corrections (Q16 per frame): 0.4 % normally, 1 % for a large excess.
+const SLEW_SMALL: u32 = 262;
+const SLEW_LARGE: u32 = 655;
 
 impl JitterBuffer {
     pub fn new(cfg: JitterConfig) -> Self {
@@ -147,6 +157,8 @@ impl JitterBuffer {
             window_bad: false,
             quiet_frames: 0,
             pending: 0,
+            frac: 0,
+            slip: 0,
             dry_frames: 0,
             in_dry: false,
             last_out: [0; MAX_CHANNELS],
@@ -268,6 +280,14 @@ impl JitterBuffer {
         }
     }
 
+    /// Index in `data` of frame `pos`, when its packet is present.
+    #[inline]
+    fn frame_base(&self, pos: i64) -> Option<usize> {
+        let ext = pos.div_euclid(self.fpp);
+        let slot = ext.rem_euclid(self.cfg.slots as i64) as usize;
+        (self.seqs[slot] == ext).then(|| (slot * self.cfg.frames_per_packet + (pos - ext * self.fpp) as usize) * self.cfg.channels)
+    }
+
     fn us_to_frames(&self, us: i64) -> i64 {
         us * self.cfg.sample_rate as i64 / 1_000_000
     }
@@ -291,23 +311,18 @@ impl JitterBuffer {
             self.read_pos = (start - self.margin - frames as i64 + elapsed).min(start);
         }
 
-        let mut i = 0usize;
-        // Drift / size correction: drop or repeat a frame.
-        if self.pending > 0 && self.newest_end - self.read_pos > frames as i64 + 2 {
-            let k = if self.pending > self.fpp { 2 } else { 1 };
-            self.read_pos += k;
-            self.pending -= k;
-            self.counters.dropped_frames += k as u32;
-        } else if self.pending < 0 && frames > 1 {
-            for c in 0..ch {
-                out[c] = clamp16(self.last_out[c]);
-            }
-            i = 1;
-            self.pending += 1;
-            self.counters.inserted_frames += 1;
-        }
+        // Drift / size correction: play a little faster or slower.
+        let slew = if self.pending.abs() > 2 * self.fpp { SLEW_LARGE } else { SLEW_SMALL };
+        let step: u32 = if self.pending > 0 && self.newest_end - self.read_pos > frames as i64 + 2 {
+            ONE + slew
+        } else if self.pending < 0 {
+            ONE - slew
+        } else {
+            ONE
+        };
+        let adj = step as i64 - ONE as i64;
 
-        let first_pos = self.read_pos;
+        let mut i = 0usize;
         let mut info_done = false;
         while i < frames {
             if self.read_pos >= self.newest_end {
@@ -325,50 +340,64 @@ impl JitterBuffer {
             self.in_dry = false;
             self.dry_frames = 0;
             let ext = self.read_pos.div_euclid(self.fpp);
-            let off = (self.read_pos - ext * self.fpp) as usize;
-            let slot = ext.rem_euclid(self.cfg.slots as i64) as usize;
-            let take = (self.cfg.frames_per_packet - off).min(frames - i);
-            if self.seqs[slot] == ext {
-                if !info_done && self.read_pos == first_pos {
-                    info = ReadInfo { meta: Some(self.meta[slot]), frame_offset: off as u32 };
-                }
-                let base = (slot * self.cfg.frames_per_packet + off) * ch;
-                for f in 0..take {
+            match self.frame_base(self.read_pos) {
+                Some(base) => {
+                    if !info_done {
+                        let slot = ext.rem_euclid(self.cfg.slots as i64) as usize;
+                        info = ReadInfo { meta: Some(self.meta[slot]), frame_offset: (self.read_pos - ext * self.fpp) as u32 };
+                    }
+                    let next = if self.frac != 0 { self.frame_base(self.read_pos + 1) } else { None };
                     for c in 0..ch {
-                        let mut v = self.data[base + f * ch + c] as i32;
+                        let a = self.data[base + c] as i32;
+                        let mut v = match next {
+                            Some(nb) => a + (((self.data[nb + c] as i32 - a) as i64 * self.frac as i64) >> 16) as i32,
+                            None => a,
+                        };
                         if self.fade_in > 0 {
                             let w = FADE_IN - self.fade_in;
                             let concealed = self.last_out[c] * self.conceal_gain / Q15;
                             v = (v * w + concealed * self.fade_in) / FADE_IN;
                         }
-                        out[(i + f) * ch + c] = clamp16(v);
+                        out[i * ch + c] = clamp16(v);
+                        self.last_out[c] = out[i * ch + c] as i32;
                     }
                     if self.fade_in > 0 {
                         self.fade_in -= 1;
                         self.conceal_gain = self.conceal_gain * 31 / 32;
-                    }
-                    if f + 1 == take || self.fade_in == 0 {
-                        for c in 0..ch {
-                            self.last_out[c] = out[(i + f) * ch + c] as i32;
-                        }
+                    } else {
+                        self.conceal_gain = Q15;
                     }
                 }
-                if self.fade_in == 0 {
-                    self.conceal_gain = Q15;
+                None if ext < self.first_ext => {
+                    // Headroom before the first packet: plain silence.
+                    out[i * ch..(i + 1) * ch].iter_mut().for_each(|s| *s = 0);
                 }
-            } else if ext < self.first_ext {
-                // Headroom before the first packet: plain silence.
-                out[i * ch..(i + take) * ch].iter_mut().for_each(|s| *s = 0);
-            } else {
-                if ext != self.last_missing {
-                    self.last_missing = ext;
-                    self.counters.lost += 1;
+                None => {
+                    if ext != self.last_missing {
+                        self.last_missing = ext;
+                        self.counters.lost += 1;
+                    }
+                    self.conceal(&mut out[i * ch..(i + 1) * ch], 1);
                 }
-                self.conceal(&mut out[i * ch..(i + take) * ch], take);
             }
             info_done = true;
-            self.read_pos += take as i64;
-            i += take;
+            // Advance by `step` (1 ± slew) frames.
+            let pos = self.frac + step;
+            self.read_pos += (pos >> 16) as i64;
+            self.frac = pos & (ONE - 1);
+            if adj != 0 {
+                self.slip += adj;
+                if self.slip >= ONE as i64 {
+                    self.slip -= ONE as i64;
+                    self.pending -= 1;
+                    self.counters.dropped_frames += 1;
+                } else if self.slip <= -(ONE as i64) {
+                    self.slip += ONE as i64;
+                    self.pending += 1;
+                    self.counters.inserted_frames += 1;
+                }
+            }
+            i += 1;
         }
 
         // A long silence from the sender: drop the stream so that it starts
@@ -396,8 +425,8 @@ impl JitterBuffer {
             self.quiet_frames = 0;
         } else {
             self.quiet_frames += self.window_acc;
-            // Calm for 5 s: try a bit less buffering.
-            if self.quiet_frames >= self.cfg.sample_rate as i64 * 5 {
+            // Calm for 2 s: try a bit less buffering.
+            if self.quiet_frames >= self.cfg.sample_rate as i64 * 2 {
                 self.margin = (self.margin - (self.fpp / 4).max(6)).max(min);
                 self.quiet_frames = 0;
             }
@@ -521,6 +550,54 @@ mod tests {
             }
         }
         jb
+    }
+
+    /// Drift correction must not create clicks: a 440 Hz sine read with a
+    /// 500 ppm clock difference keeps sample-to-sample steps close to the
+    /// sine's own slope (dropping a whole sample would double it).
+    #[test]
+    fn drift_correction_is_smooth() {
+        for ratio in [1.0005f64, 0.9995] {
+            let mut jb = JitterBuffer::new(cfg());
+            let mut out = vec![0i16; FPP];
+            let sine = |seq: u32| -> Vec<u8> {
+                (0..FPP)
+                    .flat_map(|f| {
+                        let t = (seq as usize * FPP + f) as f64 / 48_000.0;
+                        (((t * 440.0 * std::f64::consts::TAU).sin() * 10_000.0) as i16).to_le_bytes()
+                    })
+                    .collect()
+            };
+            let (period, send_period) = (2500.0, 2500.0 / ratio);
+            let (mut next_send, mut next_read, mut seq) = (0.0f64, 1300.0f64, 0u32);
+            let mut prev: Option<i16> = None;
+            let mut max_step = 0i32;
+            while next_read < 20e6 {
+                if next_send <= next_read {
+                    let m = PacketMeta { arrival: next_send as u64, ..meta(seq) };
+                    jb.insert(seq, m, &sine(seq));
+                    seq += 1;
+                    next_send += send_period;
+                } else {
+                    jb.read(&mut out, FPP, next_read as u64);
+                    next_read += period;
+                    if next_read > 3e6 {
+                        for &v in &out {
+                            if let Some(p) = prev {
+                                max_step = max_step.max((v as i32 - p as i32).abs());
+                            }
+                            prev = Some(v);
+                        }
+                    } else {
+                        prev = out.last().copied();
+                    }
+                }
+            }
+            // Slope of the sine: 10000 * 2π * 440 / 48000 ≈ 576 per sample.
+            assert!(max_step < 640, "ratio {ratio}: max step {max_step}, {:?}", jb.counters);
+            assert_eq!(jb.counters.underruns, 0, "{:?}", jb.counters);
+            assert!(jb.counters.dropped_frames + jb.counters.inserted_frames > 100, "{:?}", jb.counters);
+        }
     }
 
     #[test]

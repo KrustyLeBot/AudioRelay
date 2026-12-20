@@ -191,6 +191,8 @@ pub struct Renderer {
     stats: proto::Stats,
     last_report: u64,
     pub headset_label: String,
+    /// Output stream summary sent to the PCs ("Android, 2 canaux, …").
+    pub route_label: String,
 }
 
 /// Fixed one-period output latency used by the simulator (no device).
@@ -248,6 +250,7 @@ impl Renderer {
             stats: proto::Stats::default(),
             last_report: 0,
             headset_label: String::new(),
+            route_label: "Android, Game + Chat mélangés".into(),
         }
     }
 
@@ -480,7 +483,7 @@ impl Renderer {
             st.headset.clear();
             st.route.clear();
             st.headset.push_str(&self.headset_label);
-            st.route.push_str("Android, Game + Chat mélangés");
+            st.route.push_str(&self.route_label);
             if st.samples > 0 {
                 let total = st.latency_avg_us + st.capture_us;
                 if best == 0 || total < best {

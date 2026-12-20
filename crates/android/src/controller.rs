@@ -246,6 +246,12 @@ fn open_all(st: &mut Streams, c: &mut CbCtx, ctx_ptr: *mut CbCtx, dev: &Devices,
         set_fallback(st, shared);
         c.renderer.output_started(st.out_rate as u32);
         c.renderer.headset_label = if dev.out_id > 0 { dev.out_name.clone() } else { String::new() };
+        c.renderer.route_label = format!(
+            "Android, Game + Chat mélangés, {} canal(aux), rafale {:.1} ms, {}",
+            ch,
+            st.burst as f64 * 1000.0 / st.out_rate as f64,
+            if aaudio::AAudioStream_getSharingMode(s) == aaudio::SHARING_MODE_EXCLUSIVE { "exclusif MMAP" } else { "partagé" }
+        );
         let r = aaudio::AAudioStream_requestStart(s);
         if r != aaudio::OK {
             return Err(format!("démarrage de la sortie : {}", aaudio::result_text(r)));

@@ -140,6 +140,10 @@ pub fn main() {
     let elevated_setup = args.iter().any(|a| a == "--setup-devices");
     crate::util::init_log(if elevated_setup { "audiorelay-setup" } else { "audiorelay" });
     log(&format!("AudioRelay {} starting, args {:?}", audiorelay_core::version_string(), &args[1..]));
+    // 1 ms timer resolution: the capture loop polls every millisecond.
+    unsafe {
+        windows::Win32::Media::timeBeginPeriod(1);
+    }
 
     if elevated_setup {
         unsafe {

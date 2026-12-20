@@ -120,7 +120,7 @@ public class MainActivity extends Activity {
 
         CheckBox screen = new CheckBox(this);
         screen.setText("Garder l'écran allumé (Wi-Fi basse latence plus fiable)");
-        screen.setChecked(p.getBoolean(Prefs.KEEP_SCREEN, false));
+        screen.setChecked(p.getBoolean(Prefs.KEEP_SCREEN, true));
         applyScreen(screen.isChecked());
         screen.setOnCheckedChangeListener((b, on) -> {
             Prefs.get(this).edit().putBoolean(Prefs.KEEP_SCREEN, on).apply();

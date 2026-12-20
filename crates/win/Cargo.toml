@@ -16,6 +16,7 @@ audiorelay-core = { path = "../core" }
 version = "0.61"
 features = [
     "Win32_Foundation",
+    "Win32_Media",
     "Win32_Media_Audio",
     "Win32_Media_KernelStreaming",
     "Win32_Media_Multimedia",

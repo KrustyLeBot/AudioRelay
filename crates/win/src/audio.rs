@@ -33,6 +33,10 @@ pub struct AudioStatus {
     pub mic_error: Option<String>,
     pub packets_sent: u64,
     pub mic_fill_us: u32,
+    /// Average size of the blocks Windows hands to the loopback capture (µs).
+    pub capture_chunk_us: u32,
+    /// Microphone: receiver capture → ready to play in the virtual mic (µs).
+    pub mic_latency_us: u32,
 }
 
 pub struct Shared {
@@ -263,18 +267,22 @@ impl Ring {
     }
 }
 
-/// Drains one loopback stream into a ring. Returns false if the device is gone.
-unsafe fn drain(lb: &Loopback, ring: &mut Ring, mono: bool) -> windows::core::Result<()> {
+/// Drains one loopback stream into a ring. Returns the number of blocks
+/// and frames read.
+unsafe fn drain(lb: &Loopback, ring: &mut Ring, mono: bool) -> windows::core::Result<(u32, u32)> {
+    let (mut blocks, mut total) = (0u32, 0u32);
     loop {
         let n = lb.capture.GetNextPacketSize()?;
         if n == 0 {
-            return Ok(());
+            return Ok((blocks, total));
         }
         let mut data: *mut u8 = std::ptr::null_mut();
         let mut frames = 0u32;
         let mut flags = 0u32;
         let mut qpc = 0u64;
         lb.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
+        blocks += 1;
+        total += frames;
         let frames = frames as usize;
         let silent = flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null();
         let ts = if qpc > 0 { qpc / 10 } else { now_us() };
@@ -358,16 +366,30 @@ pub fn capture_thread(sh: Arc<Shared>) {
             Some(c) => vec![g.event.0, c.event.0],
             None => vec![g.event.0],
         };
+        let (mut chunk_blocks, mut chunk_frames) = (0u64, 0u64);
         let err = loop {
             if sh.stop.load(Ordering::Relaxed) {
                 break None;
             }
-            // Events may not fire for loopback on old builds: also poll.
+            // The loopback event only fires once per client period (10 ms):
+            // poll every millisecond (timeBeginPeriod(1) is set at start) so
+            // each engine period's block leaves as soon as it exists.
             unsafe {
-                let _ = WaitForMultipleObjects(&events, false, 3);
+                let _ = WaitForMultipleObjects(&events, false, 1);
             }
-            if let Err(e) = unsafe { drain(&g, &mut game_ring, false) } {
-                break Some(e);
+            match unsafe { drain(&g, &mut game_ring, false) } {
+                Ok((b, f)) => {
+                    chunk_blocks += b as u64;
+                    chunk_frames += f as u64;
+                }
+                Err(e) => break Some(e),
+            }
+            if chunk_blocks >= 200 {
+                if let Ok(mut st) = sh.status.try_lock() {
+                    st.capture_chunk_us = (chunk_frames * 1_000_000 / chunk_blocks / RATE as u64) as u32;
+                }
+                chunk_blocks = 0;
+                chunk_frames = 0;
             }
             if let Some(c) = &c {
                 if let Err(e) = unsafe { drain(c, &mut chat_ring, true) } {
@@ -505,6 +527,7 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer) {
         }
         // Keep about two engine periods queued.
         let target = (out.period_frames * 2).min(out.buffer_frames);
+        let (mut mic_lat_sum, mut mic_lat_n) = (0i64, 0i64);
         let err: Option<windows::core::Error> = loop {
             if sh.stop.load(Ordering::Relaxed) {
                 break None;
@@ -547,7 +570,18 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer) {
             let n = n.min(scratch.len());
             match &mut jb {
                 Some(j) => {
-                    j.read(&mut scratch[..n], n, now_us());
+                    let now = now_us();
+                    let info = j.read(&mut scratch[..n], n, now);
+                    if let (Some(m), true) = (info.meta, sh.link.offset_valid.load(Ordering::Relaxed)) {
+                        let off = sh.link.offset_us.load(Ordering::Relaxed);
+                        let captured = m.capture_ts as i64 - off + info.frame_offset as i64 * 1_000_000 / rate as i64;
+                        let plays = now as i64 + padding as i64 * 1_000_000 / rate as i64;
+                        let lat = plays - captured;
+                        if lat > 0 && lat < 1_000_000 {
+                            mic_lat_sum += lat;
+                            mic_lat_n += 1;
+                        }
+                    }
                 }
                 None => scratch[..n].iter_mut().for_each(|s| *s = 0),
             }
@@ -559,6 +593,13 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer) {
                     }
                     Err(e) => break Some(e),
                 }
+            }
+            if mic_lat_n >= 100 {
+                if let Ok(mut st) = sh.status.try_lock() {
+                    st.mic_latency_us = (mic_lat_sum / mic_lat_n) as u32;
+                }
+                mic_lat_sum = 0;
+                mic_lat_n = 0;
             }
             if let Ok(mut st) = sh.status.try_lock() {
                 st.mic_fill_us = jb.as_ref().map(|j| (j.fill_frames().max(0) as u64 * 1_000_000 / rate as u64) as u32).unwrap_or(0);

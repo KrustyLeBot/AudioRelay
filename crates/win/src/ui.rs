@@ -239,6 +239,12 @@ fn status_text(app: &App) -> String {
     t += &format!("  Game  : {}\r\n", if a.game.is_empty() { "—" } else { &a.game });
     t += &format!("  Chat  : {}\r\n", if a.chat.is_empty() { "—" } else { &a.chat });
     t += &format!("  Micro : {}  (tampon {})\r\n", if a.mic.is_empty() { "—" } else { &a.mic }, ms(a.mic_fill_us));
+    if a.mic_latency_us > 0 {
+        t += &format!("  Latence micro : {}  (casque → micro virtuel Windows, sans Discord)\r\n", ms(a.mic_latency_us));
+    }
+    if a.capture_chunk_us > 0 {
+        t += &format!("  Blocs de capture Windows : {}\r\n", ms(a.capture_chunk_us));
+    }
     t += &format!(
         "  Mixeur Windows : période {}{}\r\n",
         ms(a.engine_period_us),
