@@ -156,7 +156,7 @@ pub fn main() {
 
     // Single instance (after an update the old one may still be exiting).
     let name = wide("Local\\AudioRelay.SingleInstance");
-    let mut tries = if args.iter().any(|a| a == "--after-update") { 50 } else { 1 };
+    let mut tries = if args.iter().any(|a| a == "--after-update") { 300 } else { 1 };
     let _mutex = loop {
         let m = unsafe { CreateMutexW(None, true, PCWSTR(name.as_ptr())) };
         let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
@@ -168,7 +168,12 @@ pub fn main() {
             ui::message_box("AudioRelay est déjà lancé (icône près de l'horloge).", false);
             return;
         }
-        drop(m);
+        // Close our handle, or the mutex would stay alive because of us.
+        if let Ok(h) = m {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(h);
+            }
+        }
         std::thread::sleep(std::time::Duration::from_millis(100));
     };
     unsafe {
