@@ -43,6 +43,7 @@ pub enum Role {
     InternalAlt,
 }
 
+#[allow(dead_code)]
 impl Role {
     pub fn new_name(self) -> &'static str {
         match self {

@@ -917,16 +917,23 @@ unsafe fn capture_keepalive(id: &str) -> Option<IAudioClient> {
 unsafe fn open_mic_out(id: &str, source: Option<&devices::Endpoint>, rate: u32) -> windows::core::Result<MicOut> {
     let dev = devices::device_by_id(id)?;
     let cap_keep = source.and_then(|e| capture_keepalive(&e.id));
-    // Low latency first: IAudioClient3 at the minimum period, in the mix format.
+    // Low latency first: IAudioClient3 in the mix format, at the smallest
+    // period of at least 3 ms. Below that the buffer Windows gives (about two
+    // periods) is shorter than a cable's transfer interval (3 ms on VAC) and
+    // the microphone crackles.
     if let Ok(c3) = dev.Activate::<IAudioClient3>(CLSCTX_ALL, None) {
         if let Ok(mix) = c3.GetMixFormat() {
             let f = describe(mix);
             let (mut def, mut fund, mut min, mut max) = (0u32, 0u32, 0u32, 0u32);
+            let got = c3.GetSharedModeEnginePeriod(mix, &mut def, &mut fund, &mut min, &mut max).is_ok() && min > 0;
+            let want = rate * 3 / 1000;
+            let fund = fund.max(1);
+            let period = if min >= want { min } else { (min + (want - min).div_ceil(fund) * fund).min(max.max(min)) };
             let ok = f.rate == rate
-                && c3.GetSharedModeEnginePeriod(mix, &mut def, &mut fund, &mut min, &mut max).is_ok()
-                && min > 0
-                && min < def
-                && c3.InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, min, mix, None).is_ok();
+                && got
+                && period < def
+                && c3.InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, period, mix, None).is_ok();
+            let min = period;
             CoTaskMemFree(Some(mix as *const _));
             if ok {
                 use windows::core::Interface;
