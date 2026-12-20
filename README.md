@@ -49,10 +49,18 @@ PC side
 - WASAPI loopback capture straight from the Windows mixer of the Game and Chat
   endpoints (the virtual cable's own buffer is bypassed).
 - A silent `IAudioClient3` stream at the endpoint's **minimum engine period**
-  keeps the Windows mixer running at its lowest period (often ~3 ms instead of
-  10 ms) when the driver allows it.
-- Capture thread registered with MMCSS "Pro Audio". Packets are sent as soon
-  as 2.5 ms of audio is available, marked DSCP EF ("voice"), no retransmission.
+  keeps the Windows mixer running at its lowest period when the driver allows
+  it, and a second, ordinary silent stream keeps the loopback flowing: Windows
+  only delivers loopback blocks while an ordinary stream plays, and Game paces
+  the packets (without it, Chat alone was never sent).
+- Capture thread registered with MMCSS "Pro Audio". A loopback block is sent
+  the moment Windows hands it over, marked DSCP EF ("voice"), no
+  retransmission.
+- The microphone is played into its cable through an **ordinary** shared
+  stream. A low-latency (`IAudioClient3`) stream into a Virtual Audio Cable
+  line comes out with blocks played out of place (measured with a sine: 22
+  glitches per second at a 3 ms period, none with the ordinary 10 ms stream),
+  which is heard as crackling. It costs about 10 ms of microphone latency.
 
 Network
 - UDP, PCM 16-bit 48 kHz, 3 channels upstream (Game L, Game R, Chat mono,
@@ -188,9 +196,13 @@ cables, in case Windows moved them to the headset).
   off or on (`local_mode` in `config.ini`).
 - The headset is found by name: `local_device = arctis` (comma-separated
   words; change it for another headset).
-- Latency: the loopback capture (~10 ms blocks, the VB-Cable floor) plus the
-  headset output at the smallest Windows engine period. Shown in
-  *Statistiques…* (*Latence locale*) and in the tooltip.
+- Latency: about 8 ms on an Arctis 7 (its smallest exclusive period is 3 ms;
+  one period plus 3 ms is kept queued, and the jitter buffer absorbs the
+  uneven pace of the Windows blocks). Shown in *Statistiques…* (*Latence
+  locale*) and in the tooltip.
+- The statistics also show the peak levels of Game left / right and Chat,
+  as captured and as played locally, to check a stereo image or a silent
+  line at a glance.
 
 ## Raspberry Pi: `audiorelay`
 
@@ -255,6 +267,10 @@ to a Pi (same protocol, same password prompt, same statistics window).
 - **Chat is mixed into Game** on Android: an app can only rely on one USB
   output, so the Arctis ChatMix dial has no effect here. If the dongle shows
   two USB outputs, *Changer de sortie USB* switches between them.
+- **Mono on some headsets**: Android only opens the first USB audio interface
+  of a dongle. On the Arctis 7 that is the mono Chat output ("canaux 1" in
+  the statistics), so everything is mono on the phone, with or without
+  AudioRelay. A Raspberry Pi uses the stereo Game output.
 - Without a USB headset the app plays on the phone's default output (handy to
   test the network part) and sends no microphone.
 - *Mettre à jour* installs the latest release from inside the app: the APK is
@@ -603,6 +619,7 @@ only applies its low-latency Wi-Fi mode while the screen is on. New versions:
 | "Mot de passe refusé" | Menu → *Mot de passe du récepteur…*; on the Pi `sudo audiorelay password` sets a new one |
 | "Mettez à jour AudioRelay sur le récepteur / sur ce PC" | Pi: `sudo audiorelay update`. PC: menu → *Rechercher une mise à jour* (or download the exe again) |
 | No sound, icon green | *Reconfigurer* (statistics window); `audiorelay status` must show the headset; with VB-Cable, leave its *Latency* at the default (3x256 gives silence) |
+| No sound from an app that worked before | Apps that render through the Windows low-latency API are not in the loopback; set `cable_capture = 1` in `config.ini` |
 | Crackles | Check "Coupures sortie" and lost packets in the statistics; move the Wi-Fi key, try Ethernet, or set `alsa_periods = 3` / `jitter_min_us = 2000` |
 | Headset not detected | `audiorelay devices`; unplug/replug the dongle (hotplug is supported); see the profiles section |
 | Logs | Pi: `journalctl -u audiorelay -f`. PC: menu → *Ouvrir le journal* |
