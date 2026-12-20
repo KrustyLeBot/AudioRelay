@@ -258,6 +258,7 @@ fn status_text(app: &App) -> String {
     t += &format!("  Micro : {}  (tampon {})\r\n", if a.mic.is_empty() { "—" } else { &a.mic }, ms(a.mic_fill_us));
     if a.mic_latency_us > 0 {
         t += &format!("  Latence micro : {}  (casque → micro virtuel Windows, sans Discord)\r\n", ms(a.mic_latency_us));
+        t += &format!("  Coupures micro : {}\r\n", a.mic_underruns);
     }
     if a.capture_chunk_us > 0 {
         t += &format!("  Blocs de capture : {}  (taille des morceaux de son que Windows donne à AudioRelay)\r\n", ms(a.capture_chunk_us));
@@ -460,7 +461,11 @@ fn on_command(hwnd: HWND, id: usize) {
         ID_PASSWORD => prompt_password(false),
         ID_SETUP_HELP => message_box(&help_text(), false),
         ID_RENAME => {
-            // Pick the cables again (driver changed...) and set Windows.
+            // Name the VAC lines (administrator prompt), pick the cables
+            // again (driver changed...) and set Windows.
+            if devices::needs_rename() && !app::run_elevated_setup() {
+                message_box("Renommage des lignes annulé (il faut accepter la demande administrateur). Le reste marche quand même.", false);
+            }
             with_ctx(|c| c.app.audio.device_gen.fetch_add(1, Ordering::Relaxed));
             let cables = devices::layout().map(|l| l.describe()).unwrap_or_else(|| "aucun câble virtuel".into());
             if devices::set_windows_defaults() {

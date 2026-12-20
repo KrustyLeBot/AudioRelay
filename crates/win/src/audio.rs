@@ -37,6 +37,8 @@ pub struct AudioStatus {
     pub capture_chunk_us: u32,
     /// Microphone: receiver capture → ready to play in the virtual mic (µs).
     pub mic_latency_us: u32,
+    /// Microphone jitter buffer ran dry (crackles).
+    pub mic_underruns: u32,
     /// Local mode: headset name ("" when off).
     pub local_headset: String,
     /// Local mode: capture → plays in the headset (µs).
@@ -991,8 +993,10 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer, mut local: spsc::C
             st.mic = source.as_ref().map(|e| e.name.clone()).unwrap_or_else(|| sink.name.clone());
             st.mic_error = None;
         }
-        // Keep about two engine periods queued.
-        let target = (out.period_frames * 2).min(out.buffer_frames);
+        // Keep two engine periods queued, and never less than 6 ms: with
+        // VAC's 1 ms period two periods (2 ms) were shorter than the cable's
+        // own 3 ms transfer interval and the microphone crackled.
+        let target = (out.period_frames * 2).max(rate * 6 / 1000).min(out.buffer_frames);
         let (mut mic_lat_sum, mut mic_lat_n) = (0i64, 0i64);
         let mut was_local = sh.local_active.load(Ordering::Relaxed);
         let err: Option<windows::core::Error> = loop {
@@ -1024,7 +1028,7 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer, mut local: spsc::C
                 }
                 let need_new = jb.as_ref().is_none_or(|j| j.config().frames_per_packet != h.frames as usize || j.config().sample_rate != h.sample_rate);
                 if need_new {
-                    let min_us = if is_local { 1_000 } else { 2_000 };
+                    let min_us = if is_local { 1_000 } else { 3_000 };
                     jb = Some(JitterBuffer::new(JitterConfig::new(1, h.frames as usize, h.sample_rate, min_us)));
                 }
                 let meta = PacketMeta { capture_ts: h.capture_ts, send_offset_us: h.send_offset_us, arrival: d.arrival };
@@ -1079,6 +1083,7 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer, mut local: spsc::C
             }
             if let Ok(mut st) = sh.status.try_lock() {
                 st.mic_fill_us = jb.as_ref().map(|j| (j.fill_frames().max(0) as u64 * 1_000_000 / rate as u64) as u32).unwrap_or(0);
+                st.mic_underruns = jb.as_ref().map(|j| j.counters.underruns).unwrap_or(0);
             }
         };
         unsafe {

@@ -285,6 +285,36 @@ pub fn main() {
     log("Bye");
 }
 
+/// Runs this exe elevated with `--setup-devices` (renames the VAC lines;
+/// Windows asks for administrator rights). Returns true on success.
+pub fn run_elevated_setup() -> bool {
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+    let (verb, file, params) = (wide("runas"), wide(&exe), wide("--setup-devices"));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    unsafe {
+        if ShellExecuteExW(&mut info).is_err() {
+            log("Elevated setup cancelled");
+            return false;
+        }
+        let _ = WaitForSingleObject(info.hProcess, 30_000);
+        let mut code = 1u32;
+        let _ = GetExitCodeProcess(info.hProcess, &mut code);
+        let _ = windows::Win32::Foundation::CloseHandle(info.hProcess);
+        code == 0
+    }
+}
+
 fn watch_defaults(a: Arc<audio::Shared>) {
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);

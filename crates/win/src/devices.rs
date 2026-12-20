@@ -69,6 +69,9 @@ pub struct Endpoint {
 /// Classifies an endpoint by its description / friendly name, before or
 /// after renaming.
 pub fn classify(e: &Endpoint) -> Option<Role> {
+    if vac_line(e).is_some() {
+        return None;
+    }
     let n = format!("{} | {}", e.desc, e.name).to_lowercase();
     let has = |s: &str| n.contains(&s.to_lowercase());
     // The driver's interface name, in the last parentheses of the friendly
@@ -480,21 +483,53 @@ fn set_default(id: &str, roles: &[ERole]) -> bool {
     }
 }
 
+/// AudioRelay names for the Virtual Audio Cable lines of `l`. The line
+/// number stays in the name, so `vac_line` still finds it after renaming.
+pub fn vac_names(l: &Layout, eps: &[Endpoint]) -> Vec<(String, String)> {
+    if l.kind != CableKind::Vac {
+        return Vec::new();
+    }
+    let n_of = |e: &Option<Endpoint>| e.as_ref().and_then(vac_line);
+    let (game, chat, mic) = (vac_line(&l.game), n_of(&l.chat), n_of(&l.mic_source));
+    let mut out = Vec::new();
+    for e in eps {
+        let Some(n) = vac_line(e) else { continue };
+        let role = if Some(n) == game {
+            if e.render { "Game" } else { "interne Game" }
+        } else if Some(n) == chat {
+            if e.render { "Chat" } else { "interne Chat" }
+        } else if Some(n) == mic {
+            if e.render { "interne micro" } else { "Micro" }
+        } else {
+            continue;
+        };
+        let name = format!("AudioRelay {role} (ligne {n})");
+        if e.desc != name {
+            out.push((e.id.clone(), name));
+        }
+    }
+    out
+}
+
+/// True when some VAC line does not carry its AudioRelay name yet.
+pub fn needs_rename() -> bool {
+    let eps = list();
+    layout_from(&eps).is_some_and(|l| !vac_names(&l, &eps).is_empty())
+}
+
 /// Renames the cable endpoints (needs administrator rights). Returns the
 /// number renamed.
 pub fn rename_all() -> usize {
+    let eps = list();
+    let Some(l) = layout_from(&eps) else { return 0 };
     let mut n = 0;
-    for e in list() {
-        let Some(role) = classify(&e) else { continue };
-        if e.desc == role.new_name() {
-            continue;
-        }
-        match rename(&e.id, role.new_name()) {
+    for (id, name) in vac_names(&l, &eps) {
+        match rename(&id, &name) {
             Ok(()) => {
                 n += 1;
-                log(&format!("Renamed '{}' to '{}'", e.name, role.new_name()));
+                log(&format!("Renamed {id} to '{name}'"));
             }
-            Err(err) => log(&format!("Cannot rename '{}': {err}", e.name)),
+            Err(err) => log(&format!("Cannot rename {id}: {err}")),
         }
     }
     n
@@ -594,6 +629,32 @@ mod tests {
         assert_eq!(l.chat.unwrap().id, "1");
         assert!(layout_from(&vb).is_none());
         assert_eq!(classify(&ep("Line 1 (Virtual Audio Cable)", "Line 1", true)), None);
+    }
+
+    #[test]
+    fn vac_names_keep_the_line_number() {
+        let vac = |_n: u32, desc: &str| {
+            vec![ep(&format!("{desc} (Virtual Audio Cable)"), desc, true), ep(&format!("{desc} (Virtual Audio Cable)"), desc, false)]
+        };
+        let eps = ids([vac(1, "Line 1"), vac(2, "Line 2"), vac(3, "Line 3")].concat());
+        let l = layout_from(&eps).unwrap();
+        let names = vac_names(&l, &eps);
+        assert_eq!(names.len(), 6);
+        assert!(names.contains(&("0".into(), "AudioRelay Game (ligne 1)".into())));
+        assert!(names.contains(&("5".into(), "AudioRelay Micro (ligne 3)".into())));
+        // After renaming: same layout, nothing left to rename.
+        let renamed: Vec<Endpoint> = eps
+            .iter()
+            .map(|e| {
+                let n = names.iter().find(|(id, _)| *id == e.id).map(|(_, n)| n.clone()).unwrap_or(e.desc.clone());
+                Endpoint { name: format!("{n} (Virtual Audio Cable)"), desc: n, ..e.clone() }
+            })
+            .collect();
+        let l2 = layout_from(&renamed).unwrap();
+        assert_eq!(l2.game.id, "0");
+        assert_eq!(l2.chat.as_ref().unwrap().id, "2");
+        assert_eq!(l2.mic_source.as_ref().unwrap().id, "5");
+        assert!(vac_names(&l2, &renamed).is_empty());
     }
 
     #[test]
