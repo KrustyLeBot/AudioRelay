@@ -240,8 +240,10 @@ fn open_all(st: &mut Streams, c: &mut CbCtx, ctx_ptr: *mut CbCtx, dev: &Devices,
         c.out_ch = ch as usize;
         c.out_float = aaudio::AAudioStream_getFormat(s) == aaudio::FORMAT_PCM_FLOAT;
         st.burst = aaudio::AAudioStream_getFramesPerBurst(s).max(16);
-        // Two bursts: the usual low-latency setting; grown after underruns.
-        aaudio::AAudioStream_setBufferSizeInFrames(s, st.burst * 2);
+        // One burst in exclusive (MMAP) mode, two otherwise; grown by one
+        // burst after each underrun.
+        let mmap = aaudio::AAudioStream_getSharingMode(s) == aaudio::SHARING_MODE_EXCLUSIVE;
+        aaudio::AAudioStream_setBufferSizeInFrames(s, st.burst * if mmap { 1 } else { 2 });
         st.last_xruns = 0;
         set_fallback(st, shared);
         c.renderer.output_started(st.out_rate as u32);
