@@ -294,8 +294,53 @@ struct Loopback {
     /// Low-latency silent render stream that keeps the endpoint's engine
     /// running at its smallest period (and loopback flowing in silence).
     _keepalive: Option<IAudioClient>,
+    /// Ordinary render stream fed with silence. The 10 ms loopback only
+    /// delivers blocks while an ordinary stream plays on the endpoint (the
+    /// low-latency keepalive never shows up in it): without this one, a
+    /// line where nothing plays stops the packets, and Chat alone was
+    /// never sent because Game paces them.
+    silence: Option<Silence>,
     engine_period_us: u32,
     low_latency: bool,
+}
+
+struct Silence {
+    client: IAudioClient,
+    render: IAudioRenderClient,
+    buffer_frames: u32,
+}
+
+impl Silence {
+    unsafe fn open(dev: &IMMDevice) -> Option<Silence> {
+        let client: IAudioClient = dev.Activate(CLSCTX_ALL, None).ok()?;
+        let mix = client.GetMixFormat().ok()?;
+        let r = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 0, 0, mix, None);
+        CoTaskMemFree(Some(mix as *const _));
+        r.ok()?;
+        let render: IAudioRenderClient = client.GetService().ok()?;
+        let buffer_frames = client.GetBufferSize().ok()?;
+        let s = Silence { client, render, buffer_frames };
+        s.feed();
+        s.client.Start().ok()?;
+        Some(s)
+    }
+
+    /// Tops the buffer up with silence.
+    unsafe fn feed(&self) {
+        let Ok(padding) = self.client.GetCurrentPadding() else { return };
+        let free = self.buffer_frames.saturating_sub(padding);
+        if free > 0 && self.render.GetBuffer(free).is_ok() {
+            let _ = self.render.ReleaseBuffer(free, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
+        }
+    }
+}
+
+impl Loopback {
+    unsafe fn feed_silence(&self) {
+        if let Some(s) = &self.silence {
+            s.feed();
+        }
+    }
 }
 
 unsafe fn open_keepalive(dev: &IMMDevice, low_latency: bool) -> (Option<IAudioClient>, u32, bool) {
@@ -340,6 +385,10 @@ unsafe fn open_keepalive(dev: &IMMDevice, low_latency: bool) -> (Option<IAudioCl
 unsafe fn open_loopback(id: &str, low_latency: bool) -> windows::core::Result<Loopback> {
     let dev = devices::device_by_id(id)?;
     let (keep, period_us, low) = open_keepalive(&dev, low_latency);
+    let silence = Silence::open(&dev);
+    if silence.is_none() {
+        log("Silent keepalive stream refused: packets stop while nothing plays");
+    }
     let base = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
     // First choice (low-latency cables only): an IAudioClient3 loopback stream at the engine's minimum
     // period, so Windows hands over blocks of ~3 ms instead of 10 ms.
@@ -361,7 +410,7 @@ unsafe fn open_loopback(id: &str, low_latency: bool) -> windows::core::Result<Lo
                 let capture: IAudioCaptureClient = client.GetService()?;
                 client.Start()?;
                 log(&format!("Low-latency loopback: {min} frames per block ({:?})", f));
-                return Ok(Loopback { client, capture, event, fmt: f, _keepalive: keep, engine_period_us: period_us, low_latency: low });
+                return Ok(Loopback { client, capture, event, fmt: f, _keepalive: keep, silence, engine_period_us: period_us, low_latency: low });
             }
             log("Low-latency loopback refused; using the 10 ms loopback");
         }
@@ -397,7 +446,7 @@ unsafe fn open_loopback(id: &str, low_latency: bool) -> windows::core::Result<Lo
     client.SetEventHandle(event.0)?;
     let capture: IAudioCaptureClient = client.GetService()?;
     client.Start()?;
-    Ok(Loopback { client, capture, event, fmt, _keepalive: keep, engine_period_us: period_us, low_latency: low })
+    Ok(Loopback { client, capture, event, fmt, _keepalive: keep, silence, engine_period_us: period_us, low_latency: low })
 }
 
 /// Interleaved ring with the capture time of its first frame.
@@ -572,14 +621,14 @@ unsafe fn open_cable(id: &str, vac: bool) -> Option<Loopback> {
         let capture: IAudioCaptureClient = client.GetService().ok()?;
         client.Start().ok()?;
         log(&format!("VAC recording side: {min} frames per block (default {def}) ({f:?})"));
-        return Some(Loopback { client, capture, event, fmt: f, _keepalive: None, engine_period_us: 0, low_latency: true });
+        return Some(Loopback { client, capture, event, fmt: f, _keepalive: None, silence: None, engine_period_us: 0, low_latency: true });
     }
     let formats = [pcm16(2, RATE), crate::local::pcm(2, 24), crate::local::pcm(2, 32)];
     let (client, fmt, frames) = crate::local::open_exclusive(&dev, &formats, "cable capture")?;
     let capture: IAudioCaptureClient = client.GetService().ok()?;
     client.Start().ok()?;
     log(&format!("Cable recording side '{id}': exclusive, {frames} frames per period"));
-    Some(Loopback { client, capture, event: Event::new().ok()?, fmt, _keepalive: None, engine_period_us: 0, low_latency: true })
+    Some(Loopback { client, capture, event: Event::new().ok()?, fmt, _keepalive: None, silence: None, engine_period_us: 0, low_latency: true })
 }
 
 /// Drains one loopback stream into a ring. Returns the number of blocks
@@ -777,6 +826,12 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
                 }
             }
             let before = lb_game.frames();
+            unsafe {
+                g.feed_silence();
+                if let Some(c) = &c {
+                    c.feed_silence();
+                }
+            }
             match unsafe { drain(&g, &mut lb_game, false, true) } {
                 Ok((b, f)) => {
                     lb_blocks += b as u64;
