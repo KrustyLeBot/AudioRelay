@@ -39,16 +39,71 @@ struct Out {
 /// Exclusive stream at the device's minimum period, polled (no event):
 /// the USB headset's shared-mode period is 10 ms, its exclusive one is
 /// much smaller. Apps play into the cables, so nobody else needs it.
+/// The format the driver itself runs at (Sound settings > Advanced), which
+/// is the one exclusive mode is most likely to accept.
+unsafe fn device_format(dev: &IMMDevice) -> Option<Vec<u8>> {
+    use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
+    use windows::Win32::System::Com::STGM_READ;
+    let store = dev.OpenPropertyStore(STGM_READ).ok()?;
+    let mut pv = store.GetValue(&PKEY_AudioEngine_DeviceFormat).ok()?;
+    let blob = pv.Anonymous.Anonymous.Anonymous.blob;
+    let out = (!blob.pBlobData.is_null() && blob.cbSize as usize >= std::mem::size_of::<WAVEFORMATEX>())
+        .then(|| std::slice::from_raw_parts(blob.pBlobData, blob.cbSize as usize).to_vec());
+    let _ = PropVariantClear(&mut pv);
+    out
+}
+
+/// WAVEFORMATEXTENSIBLE version of a PCM format.
+fn extensible(f: &WAVEFORMATEX) -> Vec<u8> {
+    use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
+    let mut e = WAVEFORMATEXTENSIBLE::default();
+    e.Format = *f;
+    e.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE as u16;
+    e.Format.cbSize = 22;
+    e.Samples = WAVEFORMATEXTENSIBLE_0 { wValidBitsPerSample: f.wBitsPerSample };
+    e.dwChannelMask = if f.nChannels == 1 { 4 } else { 3 };
+    e.SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
+    let p = &e as *const WAVEFORMATEXTENSIBLE as *const u8;
+    unsafe { std::slice::from_raw_parts(p, std::mem::size_of::<WAVEFORMATEXTENSIBLE>()).to_vec() }
+}
+
+fn raw(f: &WAVEFORMATEX) -> Vec<u8> {
+    let p = f as *const WAVEFORMATEX as *const u8;
+    unsafe { std::slice::from_raw_parts(p, std::mem::size_of::<WAVEFORMATEX>()).to_vec() }
+}
+
+/// Exclusive stream at the device's minimum period, polled (no event).
+/// Tries the driver's own format first, then `formats` (plain and
+/// WAVEFORMATEXTENSIBLE). Every refusal is logged.
 pub(crate) unsafe fn open_exclusive(dev: &IMMDevice, formats: &[WAVEFORMATEX], what: &str) -> Option<(IAudioClient, Fmt, u32)> {
-    for want in formats {
+    let mut cands: Vec<Vec<u8>> = Vec::new();
+    if let Some(d) = device_format(dev) {
+        cands.push(d);
+    }
+    for f in formats {
+        cands.push(raw(f));
+        cands.push(extensible(f));
+    }
+    for bytes in &cands {
+        let want = bytes.as_ptr() as *const WAVEFORMATEX;
+        let fd = describe(want);
+        let label = format!("{}ch {}Hz {:?}", fd.channels, fd.rate, fd.kind);
+        if fd.rate != RATE {
+            log(&format!("{what}: exclusive {label}: not 48 kHz, skipped"));
+            continue;
+        }
         let Ok(client) = dev.Activate::<IAudioClient>(CLSCTX_ALL, None) else { return None };
-        if client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, want, None).is_err() {
+        let hr = client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, want, None);
+        if hr.is_err() {
+            log(&format!("{what}: exclusive {label} not supported ({hr:?})"));
             continue;
         }
         let (mut def, mut min) = (0i64, 0i64);
         if client.GetDevicePeriod(Some(&mut def), Some(&mut min)).is_err() || min <= 0 {
+            log(&format!("{what}: no device period"));
             continue;
         }
+        log(&format!("{what}: device periods default {} µs, minimum {} µs", def / 10, min / 10));
         // Buffer of 3 periods, filled by polling every millisecond.
         let mut period = min;
         let mut r = client.Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, 0, 3 * period, period, want, None);
@@ -56,7 +111,7 @@ pub(crate) unsafe fn open_exclusive(dev: &IMMDevice, formats: &[WAVEFORMATEX], w
         if let Err(e) = &r {
             if e.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED {
                 let frames = client.GetBufferSize().unwrap_or(0) as i64;
-                period = (10_000_000 * frames / 3 + want.nSamplesPerSec as i64 - 1) / want.nSamplesPerSec as i64;
+                period = (10_000_000 * frames / 3 + RATE as i64 - 1) / RATE as i64;
                 let Ok(c) = dev.Activate::<IAudioClient>(CLSCTX_ALL, None) else { return None };
                 client = c;
                 r = client.Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, 0, 3 * period, period, want, None);
@@ -64,12 +119,11 @@ pub(crate) unsafe fn open_exclusive(dev: &IMMDevice, formats: &[WAVEFORMATEX], w
         }
         match r {
             Ok(()) => {
-                let f = describe(want);
                 let frames = ((period as u64 * RATE as u64) / 10_000_000).max(1) as u32;
-                log(&format!("{what}: exclusive, period {frames} frames ({} µs) ({f:?})", period / 10));
-                return Some((client, f, frames));
+                log(&format!("{what}: exclusive, period {frames} frames ({} µs) ({fd:?})", period / 10));
+                return Some((client, fd, frames));
             }
-            Err(e) => log(&format!("{what}: exclusive {}ch {}bit refused: {e}", { want.nChannels }, { want.wBitsPerSample })),
+            Err(e) => log(&format!("{what}: exclusive {label} refused: {e}")),
         }
     }
     None
