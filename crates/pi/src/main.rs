@@ -64,7 +64,7 @@ fn main() {
                 packet_us: opt("--packet-us").and_then(|v| v.parse().ok()).unwrap_or_else(|| c.get_or("packet_us", 2500u32)).clamp(1000, 5000),
                 alsa_period_us: opt("--period-us").and_then(|v| v.parse().ok()).unwrap_or_else(|| c.get_or("alsa_period_us", 1000u32)).clamp(500, 20_000),
                 alsa_periods: c.get_or("alsa_periods", 3u32).clamp(2, 8),
-                jitter_min_us: c.get_or("jitter_min_us", 1000u32).min(40_000),
+                jitter_min_us: c.get_or("jitter_min_us", 500u32).min(40_000),
                 profiles,
                 realtime: !flag("--no-realtime"),
                 null_audio: flag("--null-audio"),

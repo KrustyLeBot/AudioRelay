@@ -63,7 +63,7 @@ impl Handler for NetHandler {
         w.header(proto::Kind::Mic, 0)
             .u32(h.seq)
             .u64(h.capture_ts)
-            .u16(h.send_offset_us)
+            .u16(h.send_offset_us as u16)
             .u8(h.codec)
             .u8(h.channels)
             .u16(h.frames)

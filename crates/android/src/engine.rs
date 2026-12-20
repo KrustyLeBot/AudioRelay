@@ -372,9 +372,13 @@ impl Renderer {
                 let total = play_pc - (m.capture_ts as i64 + frame_us);
                 if total > 0 && total < 1_000_000 {
                     s.latency.add(total as u32);
-                    s.packetize.add(m.send_offset_us as i64 - frame_us);
+                    // A frame sent ahead of its time (see proto::AudioHeader)
+                    // spent no time in packetization; the time until it is
+                    // due is not waiting either.
+                    let ahead = m.send_offset_us as i64 - frame_us;
+                    s.packetize.add(ahead.max(0));
                     s.network.add((m.arrival as i64 - off) - (m.capture_ts as i64 + m.send_offset_us as i64));
-                    s.jbuf.add(now as i64 - m.arrival as i64);
+                    s.jbuf.add(now as i64 - m.arrival as i64 + ahead.min(0));
                     s.output.add(out_us);
                 }
             }
@@ -429,7 +433,7 @@ impl Renderer {
                 let h = proto::AudioHeader {
                     seq: self.mic_seq,
                     capture_ts,
-                    send_offset_us: now.saturating_sub(capture_ts).min(u16::MAX as u64) as u16,
+                    send_offset_us: now.saturating_sub(capture_ts).min(i16::MAX as u64) as i16,
                     codec: proto::Codec::Pcm16 as u8,
                     channels: 1,
                     frames: self.mic_fill as u16,

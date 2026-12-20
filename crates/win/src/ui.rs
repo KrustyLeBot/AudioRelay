@@ -229,7 +229,7 @@ fn status_text(app: &App) -> String {
                 ms(s.latency_max_us + cap),
                 ms(s.latency_p99_us + cap)
             );
-            t += &format!("  Capture Windows : {}  (période du mixeur Windows)\r\n", ms(cap));
+            t += &format!("  Capture Windows : {}  (du mixeur Windows à AudioRelay)\r\n", ms(cap));
             t += &format!("  Mise en paquet  : {}\r\n", ms(s.packetize_us));
             t += &format!("  Réseau (aller)  : {}\r\n", ms(s.network_us));
             t += &format!("  Tampon de gigue : {}  (marge actuelle {})\r\n", ms(s.jitter_buffer_us), ms(s.target_margin_us));
@@ -261,7 +261,7 @@ fn status_text(app: &App) -> String {
         t += &format!("  Coupures micro : {}\r\n", a.mic_underruns);
     }
     if a.capture_chunk_us > 0 {
-        t += &format!("  Blocs de capture : {}  (taille des morceaux de son que Windows donne à AudioRelay)\r\n", ms(a.capture_chunk_us));
+        t += &format!("  Blocs de capture : {}  (Windows les donne d'avance : aucun retard)\r\n", ms(a.capture_chunk_us));
     }
     if !a.cables.is_empty() {
         t += &format!("  Câbles : {}\r\n", a.cables);

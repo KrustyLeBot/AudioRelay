@@ -145,7 +145,7 @@ fn save_config(c: &Config) -> io::Result<()> {
 }
 
 fn defaults(c: &mut Config) {
-    for (k, v) in [("packet_us", "2500"), ("alsa_period_us", "1000"), ("alsa_periods", "3"), ("jitter_min_us", "1000"), ("port", "47800")] {
+    for (k, v) in [("packet_us", "2500"), ("alsa_period_us", "1000"), ("alsa_periods", "3"), ("jitter_min_us", "500"), ("port", "47800")] {
         if c.get(k).is_none() {
             c.set(k, v);
         }

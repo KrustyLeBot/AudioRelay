@@ -391,9 +391,13 @@ pub fn audio_thread(
                 let alsa_us = delay_frames * 1_000_000 / rate as i64;
                 let play_pc = now as i64 + alsa_us - off;
                 let total = play_pc - (m.capture_ts as i64 + frame_us);
-                let packetize = m.send_offset_us as i64 - frame_us;
+                // A frame sent ahead of its time (see proto::AudioHeader)
+                // spent no time in packetization; the time until it is due
+                // is not waiting either.
+                let ahead = m.send_offset_us as i64 - frame_us;
+                let packetize = ahead.max(0);
                 let network = (m.arrival as i64 - off) - (m.capture_ts as i64 + m.send_offset_us as i64);
-                let wait = now as i64 - m.arrival as i64;
+                let wait = now as i64 - m.arrival as i64 + ahead.min(0);
                 if total > 0 && total < 1_000_000 {
                     s.latency.add(total as u32);
                     s.packetize.add(packetize);
@@ -455,7 +459,7 @@ pub fn audio_thread(
                                 let h = proto::AudioHeader {
                                     seq: mic_seq,
                                     capture_ts: now_us().saturating_sub(age),
-                                    send_offset_us: (mic_fill as u64 * 1_000_000 / mic_rate as u64) as u16,
+                                    send_offset_us: (mic_fill as u64 * 1_000_000 / mic_rate as u64).min(i16::MAX as u64) as i16,
                                     codec: proto::Codec::Pcm16 as u8,
                                     channels: 1,
                                     frames: mic_fill as u16,

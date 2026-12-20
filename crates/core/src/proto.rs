@@ -260,7 +260,10 @@ pub struct AudioHeader {
     /// Sender clock (µs) at which the first frame of the packet was captured.
     pub capture_ts: u64,
     /// Time (µs) between `capture_ts` and the moment the packet was sent.
-    pub send_offset_us: u16,
+    /// Send time minus `capture_ts` (µs). Negative when a packet leaves
+    /// before its nominal capture time: Windows hands over 10 ms of sound
+    /// at once, so the later packets of a block are sent ahead of time.
+    pub send_offset_us: i16,
     pub codec: u8,
     pub channels: u8,
     pub frames: u16,
@@ -281,7 +284,7 @@ pub fn write_audio(
     w.header(kind, session)
         .u32(h.seq)
         .u64(h.capture_ts)
-        .u16(h.send_offset_us)
+        .u16(h.send_offset_us as u16)
         .u8(h.codec)
         .u8(h.channels)
         .u16(h.frames)
@@ -302,7 +305,7 @@ pub fn read_audio<'a>(r: &mut Reader<'a>) -> Result<(AudioHeader, &'a [u8])> {
     let h = AudioHeader {
         seq: r.u32()?,
         capture_ts: r.u64()?,
-        send_offset_us: r.u16()?,
+        send_offset_us: r.u16()? as i16,
         codec: r.u8()?,
         channels: r.u8()?,
         frames: r.u16()?,

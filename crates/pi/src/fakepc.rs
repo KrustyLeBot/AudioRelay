@@ -104,7 +104,7 @@ pub fn run(o: Options) -> std::io::Result<()> {
                     samples[3 * f + 2] = c as i16;
                 }
                 phase += fpp as u64;
-                let send_offset = now_us().saturating_sub(capture_ts).min(u16::MAX as u64) as u16;
+                let send_offset = now_us().saturating_sub(capture_ts).min(i16::MAX as u64) as i16;
                 let h = AudioHeader {
                     seq,
                     capture_ts,

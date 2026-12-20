@@ -65,7 +65,7 @@ impl JitterConfig {
 pub struct PacketMeta {
     /// Sender clock (µs) of the packet's first frame.
     pub capture_ts: u64,
-    pub send_offset_us: u16,
+    pub send_offset_us: i16,
     /// Local clock (µs) at which the packet was received.
     pub arrival: u64,
 }

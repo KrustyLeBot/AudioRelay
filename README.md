@@ -70,7 +70,7 @@ Pi side
   through a lock-free queue. Integer mixing.
 - Adaptive jitter buffer per PC: it measures how early each packet arrives
   compared with the moment it is needed, keeps a small safety margin
-  (1 ms minimum), grows quickly when packets come late, shrinks slowly when the
+  (0.5 ms minimum), grows quickly when packets come late, shrinks slowly when the
   network is calm. The same control loop compensates the clock drift between
   each PC and the headset by dropping or repeating a single sample now and
   then (no resampling, cheap on the Pi 1).
@@ -100,8 +100,20 @@ PC timestamp of its first sample. For every period it plays, the Pi computes
 when the first sample will actually leave the ALSA buffer (now + ALSA delay)
 and derives the end-to-end latency in the PC's clock, with the breakdown
 (packetising, one-way network, jitter buffer, ALSA buffer). It sends the
-statistics back twice per second; Windows adds its own mixer period
-("capture Windows").
+statistics back twice per second.
+
+What "the PC timestamp of a sample" means on Windows was measured with
+impulses on a real PC (Virtual Audio Cable, mixer at a 1 ms period): the
+mixer takes 10 ms at once from an ordinary app, and the loopback hands that
+whole block to AudioRelay 0.05 ms later, about 10 ms before a sound card
+would start playing it. So a loopback block is timestamped at its arrival
+and the 10 ms block size costs nothing: the first packet of a block is
+played as soon as the jitter margin allows, the following ones are simply
+early. (Until build 28 the first sample was assumed to be one block old,
+which overstated every latency figure by about 10 ms.) Apps that render
+through the Windows low-latency API (`IAudioClient3`) do not show up in the
+10 ms loopback at all; they are only audible on the cable's recording side
+(`cable_capture = 1`).
 
 ## Decisions taken during development
 
@@ -119,10 +131,9 @@ statistics back twice per second; Windows adds its own mixer period
   - Free alternative to A+B: **Hi-Fi Cable** (free) → Game only; Discord then
     plays into Game too (no separate Chat channel, ChatMix has no effect).
   - **Preferred since build 22: Virtual Audio Cable (VAC)**, paid (trial
-    available). Windows only hands loopback audio over in 10 ms blocks on any
-    cable, but VAC's loopback is far quicker than VB-Cable's (measured on a
-    real PC: ~9 ms from the Windows mixer to AudioRelay, against 45–67 ms).
-    VAC's recording side has 1 ms blocks but was ~14 ms slower for ordinary
+    available). Windows hands loopback audio over in 10 ms blocks on any
+    cable, ahead of time (see "How the latency is measured").
+    VAC's recording side has 1 ms blocks but is 13–19 ms slower for ordinary
     apps, so it is only used with `cable_capture = 1` (AudioRelay then
     measures its delay against the loopback and keeps the faster path). Layout: 1 VAC line =
     Game + Chat, mic on VB-CABLE; 3 lines = Game / Chat / Mic.
@@ -205,7 +216,7 @@ Configuration: `/etc/audiorelay/audiorelay.conf` (restart after editing:
 | `packet_us` | 2500 | Packet duration (1000–5000 µs). Smaller = lower latency, more CPU and airtime |
 | `alsa_period_us` | 1000 | ALSA period |
 | `alsa_periods` | 3 | Periods in the ALSA buffer. 2 = 1 ms less latency, more risk of crackles on a Pi 1 |
-| `jitter_min_us` | 1000 | Smallest safety margin of the jitter buffer |
+| `jitter_min_us` | 500 | Smallest safety margin of the jitter buffer |
 | `name` | hostname | Name announced on the network |
 | `port` | 47800 | UDP port (the beacon uses 47801) |
 

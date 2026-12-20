@@ -483,7 +483,7 @@ pub fn local_thread(sh: Arc<Shared>, mut audio: spsc::Consumer, mut mic: spsc::P
                     let h = AudioHeader {
                         seq: mic_seq,
                         capture_ts: ts,
-                        send_offset_us: now.saturating_sub(ts).min(u16::MAX as u64) as u16,
+                        send_offset_us: now.saturating_sub(ts).min(i16::MAX as u64) as i16,
                         codec: proto::Codec::Pcm16 as u8,
                         channels: 1,
                         frames: FRAMES_PER_PACKET as u16,

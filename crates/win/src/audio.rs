@@ -19,6 +19,8 @@ use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize,
 use windows::Win32::System::Threading::{AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, WaitForMultipleObjects};
 
 pub(crate) const RATE: u32 = proto::SAMPLE_RATE;
+/// Windows mixer → loopback capture (µs).
+const CAPTURE_US: u32 = 100;
 
 /// What the audio threads report to the UI.
 #[derive(Default, Clone)]
@@ -498,7 +500,15 @@ unsafe fn open_cable(id: &str, vac: bool) -> Option<Loopback> {
 
 /// Drains one loopback stream into a ring. Returns the number of blocks
 /// and frames read.
-unsafe fn drain(lb: &Loopback, ring: &mut Ring, mono: bool) -> windows::core::Result<(u32, u32)> {
+///
+/// `fresh` is for loopback streams. Measured on a real PC: the Windows mixer
+/// takes 10 ms at once from an ordinary app and the loopback hands that
+/// block over within 0.1 ms, long before a sound card would play it (its
+/// position timestamp is ~10 ms in the future). So the first frame of a
+/// loopback block is new when it arrives, not one block old, and the rest
+/// of the block is ahead of time. A cable's recording side is a real-time
+/// stream instead: its first frame is one block old.
+unsafe fn drain(lb: &Loopback, ring: &mut Ring, mono: bool, fresh: bool) -> windows::core::Result<(u32, u32)> {
     let (mut blocks, mut total) = (0u32, 0u32);
     loop {
         let n = lb.capture.GetNextPacketSize()?;
@@ -514,11 +524,15 @@ unsafe fn drain(lb: &Loopback, ring: &mut Ring, mono: bool) -> windows::core::Re
         total += frames;
         let frames = frames as usize;
         let silent = flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null();
-        // The first frame was captured at least `frames` ago. Some drivers
-        // (Virtual Audio Cable's loopback) report a time in the future, which
-        // made every latency figure wrong: never trust a later time.
-        let latest = now_us().saturating_sub(frames as u64 * 1_000_000 / RATE as u64);
-        let ts = if qpc > 0 { (qpc / 10).min(latest) } else { latest };
+        let now = now_us();
+        let ts = if fresh {
+            now
+        } else {
+            // The first frame was captured at least `frames` ago; never
+            // trust a later time from the driver.
+            let latest = now.saturating_sub(frames as u64 * 1_000_000 / RATE as u64);
+            if qpc > 0 { (qpc / 10).min(latest) } else { latest }
+        };
         // Timestamp of the ring head, derived from this packet's timestamp.
         let before = ring.frames() as u64;
         ring.head_ts = ts.saturating_sub(before * 1_000_000 / RATE as u64);
@@ -595,9 +609,9 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
             st.capture_error = None;
             st.cables = lay.describe();
         }
-        // Capture latency reported to the Pi: one engine period of mixing
-        // before the loopback tap.
-        sh.link.capture_us.store(g.engine_period_us, Ordering::Relaxed);
+        // Capture latency reported to the receiver: mixer → loopback,
+        // measured at 0.05 ms on a real PC.
+        sh.link.capture_us.store(CAPTURE_US, Ordering::Relaxed);
 
         // Second path: the cables' recording side, with small blocks
         // (VAC: shared stream at the minimum period; VB-Cable: exclusive,
@@ -667,7 +681,7 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
                 let _ = WaitForMultipleObjects(&events, false, 1);
             }
             let before = lb_game.frames();
-            match unsafe { drain(&g, &mut lb_game, false) } {
+            match unsafe { drain(&g, &mut lb_game, false, true) } {
                 Ok((b, f)) => {
                     lb_blocks += b as u64;
                     lb_frames += f as u64;
@@ -678,13 +692,13 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
                 hist_lb.push(&lb_game, before);
             }
             if let Some(c) = &c {
-                if let Err(e) = unsafe { drain(c, &mut lb_chat, true) } {
+                if let Err(e) = unsafe { drain(c, &mut lb_chat, true, true) } {
                     break Some(e);
                 }
             }
             if let Some(cg) = &cable_g {
                 let before = cb_game.frames();
-                match unsafe { drain(cg, &mut cb_game, false) } {
+                match unsafe { drain(cg, &mut cb_game, false, false) } {
                     Ok((b, f)) => {
                         cb_blocks += b as u64;
                         cb_frames += f as u64;
@@ -694,7 +708,7 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
                 hist_cb.push(&cb_game, before);
             }
             if let Some(cc) = &cable_c {
-                if let Err(e) = unsafe { drain(cc, &mut cb_chat, true) } {
+                if let Err(e) = unsafe { drain(cc, &mut cb_chat, true, false) } {
                     break Some(e);
                 }
             }
@@ -738,11 +752,12 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
                     job_busy = job_tx.send(j).is_ok();
                 }
             }
-            // Pick the path: the cable costs its delay plus its blocks, the
-            // loopback costs its (10 ms) blocks. 1 ms of hysteresis.
+            // Pick the path: the cable costs its delay (measured against the
+            // loopback's arrival) plus its blocks, the loopback costs
+            // nothing. 1 ms of hysteresis.
             if let (Some(d), true) = (vb_delay, cb_chunk_us > 0) {
-                let cable_cost = d.max(0) + cb_chunk_us;
-                let want = if use_cable { cable_cost < lb_chunk_us + 1_000 } else { cable_cost + 1_000 < lb_chunk_us };
+                let cable_cost = d + cb_chunk_us;
+                let want = if use_cable { cable_cost < 1_000 } else { cable_cost < -1_000 };
                 if want != use_cable {
                     use_cable = want;
                     log(&format!("Capture path: {} (VB delay {d} µs, cable blocks {cb_chunk_us} µs, loopback blocks {lb_chunk_us} µs)", if want { "cable" } else { "loopback" }));
@@ -817,7 +832,7 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
                 let h = AudioHeader {
                     seq,
                     capture_ts: ts,
-                    send_offset_us: now.saturating_sub(ts).min(u16::MAX as u64) as u16,
+                    send_offset_us: (now as i64 - ts as i64).clamp(i16::MIN as i64, i16::MAX as i64) as i16,
                     codec: proto::Codec::Pcm16 as u8,
                     channels: proto::UPSTREAM_CHANNELS as u8,
                     frames: fpp as u16,

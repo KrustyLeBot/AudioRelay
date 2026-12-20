@@ -41,7 +41,7 @@ pub extern "system" fn Java_com_krustylebot_audiorelay_Native_start(
         name: if name.is_empty() { "audiorelay-android".into() } else { name },
         port: if port > 0 { port as u16 } else { proto::DEFAULT_PORT },
         packet_us: if packet_us > 0 { packet_us as u32 } else { 2500 },
-        jitter_min_us: 1000,
+        jitter_min_us: 500,
         coverage_permille: if (500..=1000).contains(&coverage_permille) { coverage_permille as u32 } else { 990 },
     };
     match Engine::start(config) {
