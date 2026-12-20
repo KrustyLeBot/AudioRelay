@@ -138,7 +138,8 @@ impl Ticker {
                     self.handles.clear();
                     self.handles.extend_from_slice(events);
                     self.handles.push(t);
-                    let _ = WaitForMultipleObjects(&self.handles, false, 20);
+                    // The timeout only matters if the timer fails to fire.
+                    let _ = WaitForMultipleObjects(&self.handles, false, 3);
                     return;
                 }
             }
@@ -1162,7 +1163,9 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer, mut local: spsc::C
                 let need_new = jb.as_ref().is_none_or(|j| j.config().frames_per_packet != h.frames as usize || j.config().sample_rate != h.sample_rate);
                 if need_new {
                     let min_us = if is_local { 1_000 } else { 3_000 };
-                    jb = Some(JitterBuffer::new(JitterConfig::new(1, h.frames as usize, h.sample_rate, min_us)));
+                    // A voice with ticks is worse than a voice 2 ms later:
+                    // cover 99.9 % of the packets instead of 99 %.
+                    jb = Some(JitterBuffer::new(JitterConfig { coverage_permille: 999, ..JitterConfig::new(1, h.frames as usize, h.sample_rate, min_us) }));
                 }
                 let meta = PacketMeta { capture_ts: h.capture_ts, send_offset_us: h.send_offset_us, arrival: d.arrival };
                 jb.as_mut().unwrap().insert(h.seq, meta, payload);

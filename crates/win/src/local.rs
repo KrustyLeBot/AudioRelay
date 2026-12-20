@@ -14,7 +14,7 @@ use audiorelay_core::jitter::{JitterBuffer, JitterConfig, PacketMeta};
 use audiorelay_core::proto::{self, AudioHeader};
 use audiorelay_core::spsc;
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::{CoTaskMemFree, CLSCTX_ALL};
@@ -24,7 +24,7 @@ pub const FRAMES_PER_PACKET: usize = 48;
 
 /// Smallest jitter margin: the loopback hands over blocks, the buffer
 /// measures their spread and adds this on top.
-const MIN_MARGIN_US: u32 = 1_000;
+const MIN_MARGIN_US: u32 = 500;
 
 struct Out {
     client: IAudioClient,
@@ -347,41 +347,62 @@ pub fn local_thread(sh: Arc<Shared>, mut audio: spsc::Consumer, mut mic: spsc::P
         sh.local_active.store(true, Ordering::Relaxed);
 
         let mut jb = JitterBuffer::new(JitterConfig::new(3, FRAMES_PER_PACKET, RATE, MIN_MARGIN_US));
-        // Queue one device period plus a little headroom (we poll every ms).
-        // If the loop wakes up late, queue enough to cover the longest
-        // recent wait, so the headset never runs dry and the jitter buffer
-        // never piles up.
-        let headroom = |o: &Out, late: u32| (o.period_frames + (o.period_frames / 2).max(96).max(late)).min(o.buffer_frames);
-        let mut target;
-        let mut chat_target = chat.as_ref().map(|c| headroom(c, 0)).unwrap_or(0);
+        // Queue one device period plus 3 ms of headroom (we poll every ms).
+        // The target is fixed on purpose: one that follows the wake-up
+        // times makes the queue jump, and every jump is a gap or a pile-up
+        // in the jitter buffer (heard as crackles, build 31).
+        let headroom = |o: &Out| (o.period_frames + (o.period_frames / 2).max(96) + 48).min(o.buffer_frames);
+        let target = headroom(&game);
+        let chat_target = chat.as_ref().map(headroom).unwrap_or(0);
         let mut ticker = Ticker::new();
         let mut wake = WakeStats::default();
         let mut wake_report = now_us();
-        // Longest wait of this second and of the previous one (µs).
-        let (mut late_cur, mut late_prev, mut late_since) = (0u64, 0u64, now_us());
+        // Gaps the jitter buffer cannot see: an output that ran empty, Chat
+        // audio thrown away.
+        let mut glitches = 0u32;
+        let mut started = false;
+        // The device checks enumerate the Windows endpoints, which takes
+        // tens of milliseconds: they run in a helper thread, never in the
+        // audio loop.
+        let gone = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let checker = {
+            let (sh, hs, gone, done) = (sh.clone(), hs.clone(), gone.clone(), done.clone());
+            std::thread::Builder::new()
+                .name("local-check".into())
+                .spawn(move || {
+                    let _com = ComGuard::new();
+                    let mut n = 0u32;
+                    while !done.load(Ordering::Relaxed) && !sh.stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        n += 1;
+                        if n % 10 != 0 {
+                            continue;
+                        }
+                        // Still plugged in and still wanted?
+                        if current(&sh).is_none_or(|h| h.game.id != hs.game.id) {
+                            gone.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                        if keep_defaults(&hs) {
+                            log("Defaults restored while in local mode");
+                        }
+                    }
+                })
+                .ok()
+        };
         let mut chat_fifo: VecDeque<i16> = VecDeque::with_capacity(4096);
         let mut mic_ring: VecDeque<i16> = VecDeque::with_capacity(4096);
         let mut mic_ts = 0u64;
         let mut mic_seq = 0u32;
         let (mut lat_sum, mut lat_n) = (0i64, 0i64);
-        let mut last_check = now_us();
         let err: Option<windows::core::Error> = 'run: loop {
             if sh.stop.load(Ordering::Relaxed) {
                 break None;
             }
             ticker.wait(&[]);
             let now = now_us();
-            late_cur = late_cur.max(wake.tick(now));
-            if now.saturating_sub(late_since) >= 1_000_000 {
-                late_since = now;
-                late_prev = late_cur;
-                late_cur = 0;
-            }
-            let late = (late_cur.max(late_prev) * RATE as u64 / 1_000_000) as u32 + FRAMES_PER_PACKET as u32;
-            target = headroom(&game, late);
-            if let Some(c) = &chat {
-                chat_target = headroom(c, late);
-            }
+            wake.tick(now);
             if now.saturating_sub(wake_report) > 10_000_000 {
                 wake_report = now;
                 let (mean, max) = wake.take();
@@ -392,15 +413,8 @@ pub fn local_thread(sh: Arc<Shared>, mut audio: spsc::Consumer, mut mic: spsc::P
                     log(&format!("Local loop woke late: mean {mean} µs, max {max} µs (queue {target} frames)"));
                 }
             }
-            // Still plugged in and still wanted?
-            if now.saturating_sub(last_check) > 1_000_000 {
-                last_check = now;
-                if current(&sh).is_none_or(|h| h.game.id != hs.game.id) {
-                    break None;
-                }
-                if keep_defaults(&hs) {
-                    log("Defaults restored while in local mode");
-                }
+            if gone.load(Ordering::Relaxed) {
+                break None;
             }
             audio.drain(|d| {
                 let Ok((_, mut r)) = proto::read_header(&d.data[..d.len]) else { return };
@@ -417,7 +431,11 @@ pub fn local_thread(sh: Arc<Shared>, mut audio: spsc::Consumer, mut mic: spsc::P
                 Ok(p) => p,
                 Err(e) => break Some(e),
             };
+            if padding == 0 && started {
+                glitches += 1;
+            }
             if padding < target {
+                started = true;
                 let n = ((target - padding) as usize).min(scratch.len() / 3);
                 let info = jb.read(&mut scratch[..n * 3], n, now);
                 if let Some(m) = info.meta {
@@ -478,6 +496,7 @@ pub fn local_thread(sh: Arc<Shared>, mut audio: spsc::Consumer, mut mic: spsc::P
                 if chat_fifo.len() > max {
                     let extra = chat_fifo.len() - chat_target as usize;
                     chat_fifo.drain(..extra);
+                    glitches += 1;
                 }
             }
 
@@ -530,7 +549,7 @@ pub fn local_thread(sh: Arc<Shared>, mut audio: spsc::Consumer, mut mic: spsc::P
             if lat_n >= 200 {
                 if let Ok(mut st) = sh.status.try_lock() {
                     st.local_latency_us = (lat_sum / lat_n) as u32 + sh.link.capture_us.load(Ordering::Relaxed);
-                    st.local_underruns = jb.counters.underruns;
+                    st.local_underruns = jb.counters.underruns + glitches;
                 }
                 lat_sum = 0;
                 lat_n = 0;
@@ -544,6 +563,10 @@ pub fn local_thread(sh: Arc<Shared>, mut audio: spsc::Consumer, mut mic: spsc::P
             if let Some(m) = &mic_in {
                 let _ = m.client.Stop();
             }
+        }
+        done.store(true, Ordering::Relaxed);
+        if let Some(c) = checker {
+            let _ = c.join();
         }
         set_off(&sh, None);
         match err {
