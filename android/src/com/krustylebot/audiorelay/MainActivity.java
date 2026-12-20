@@ -138,6 +138,16 @@ public class MainActivity extends Activity {
         update.setOnClickListener(v -> startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(RELEASE_URL))));
         root.addView(update);
 
+        Button copy = new Button(this);
+        copy.setText("Copier (stats + journal)");
+        copy.setOnClickListener(v -> {
+            String text = "AudioRelay Android\n" + devices.getText() + "\n\n" + (RelayService.running ? Native.status() : "Service arrêté.");
+            android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("AudioRelay", text));
+            Toast.makeText(this, "Copié", Toast.LENGTH_SHORT).show();
+        });
+        root.addView(copy);
+
         status = new TextView(this);
         status.setTypeface(Typeface.MONOSPACE);
         status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);

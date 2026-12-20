@@ -16,8 +16,13 @@
 //!   tiny pitch change instead of the clicks of dropped/repeated samples. This one mechanism both shrinks the buffer when the
 //!   network is calm and compensates the clock drift between the sender's
 //!   sound card and ours (a faster sender makes `fill` grow, so we drop).
-//! * `margin` grows quickly when the buffer runs dry or packets arrive too
-//!   late, and decays slowly back to its minimum after a quiet period.
+//! * `margin` follows the measured network jitter: every packet's delay
+//!   (arrival − capture time) is compared with the smallest delay of the
+//!   last 5–10 s, and the 99th percentile of that excess, plus the minimum
+//!   margin, is the target. The control keeps the *jitter-free* slack (slack
+//!   + excess) at that target, so a packet late by the p99 excess still has
+//!   the minimum margin. A small extra guard grows when the buffer runs dry
+//!   and decays after each second of calm.
 //!
 //! When the buffer runs dry we stop advancing (we wait for the late packets
 //! instead of skipping them) and play a short fade-out of the last sample.
@@ -108,6 +113,12 @@ pub struct JitterBuffer {
     anchor: Option<(i64, u64)>,
     window_bad: bool,
     quiet_frames: i64,
+    /// Extra margin after underruns (frames).
+    guard: i64,
+    /// Network delay statistics, in two rotating 5 s segments.
+    seg_start: Option<u64>,
+    delay_min: [i64; 2],
+    hist: [[u16; HIST_BINS]; 2],
     pending: i64,
     /// Fractional part of the read position (Q16).
     frac: u32,
@@ -126,6 +137,9 @@ pub struct JitterBuffer {
 const FADE_IN: i32 = 64;
 const Q15: i32 = 1 << 15;
 const ONE: u32 = 1 << 16;
+const HIST_BINS: usize = 256;
+const HIST_BIN_US: i64 = 250;
+const SEGMENT_US: u64 = 5_000_000;
 /// Rate corrections (Q16 per frame): 0.4 % normally, 1 % for a large excess.
 const SLEW_SMALL: u32 = 262;
 const SLEW_LARGE: u32 = 655;
@@ -156,6 +170,10 @@ impl JitterBuffer {
             anchor: None,
             window_bad: false,
             quiet_frames: 0,
+            guard: 0,
+            seg_start: None,
+            delay_min: [i64::MAX; 2],
+            hist: [[0; HIST_BINS]; 2],
             pending: 0,
             frac: 0,
             slip: 0,
@@ -199,6 +217,8 @@ impl JitterBuffer {
         self.window_min = i64::MAX;
         self.t_last = None;
         self.anchor = None;
+        self.seg_start = None;
+        self.delay_min = [i64::MAX; 2];
         self.in_dry = false;
         self.dry_frames = 0;
         self.last_missing = -1;
@@ -255,7 +275,8 @@ impl JitterBuffer {
             // interpolated to the arrival time (continuous, so a slowly
             // sliding phase between sender and receiver is visible).
             let cursor = self.read_pos + self.us_to_frames(meta.arrival as i64 - t as i64);
-            self.window_min = self.window_min.min(start - cursor);
+            let excess = self.note_delay(&meta);
+            self.window_min = self.window_min.min(start - cursor + self.us_to_frames(excess));
         }
 
         let slot = ext.rem_euclid(self.cfg.slots as i64) as usize;
@@ -278,6 +299,43 @@ impl JitterBuffer {
             self.window_acc = 0;
             self.pending = 0;
         }
+    }
+
+    /// Records the packet's delay; returns its excess over the smallest
+    /// recent delay (µs).
+    fn note_delay(&mut self, meta: &PacketMeta) -> i64 {
+        let d = meta.arrival as i64 - meta.capture_ts as i64;
+        let seg = *self.seg_start.get_or_insert(meta.arrival);
+        if meta.arrival.saturating_sub(seg) >= SEGMENT_US {
+            self.seg_start = Some(meta.arrival);
+            self.delay_min[1] = self.delay_min[0];
+            self.delay_min[0] = i64::MAX;
+            self.hist[1] = self.hist[0];
+            self.hist[0] = [0; HIST_BINS];
+        }
+        self.delay_min[0] = self.delay_min[0].min(d);
+        let base = self.delay_min[0].min(self.delay_min[1]);
+        let excess = (d - base).max(0);
+        let bin = ((excess / HIST_BIN_US) as usize).min(HIST_BINS - 1);
+        self.hist[0][bin] = self.hist[0][bin].saturating_add(1);
+        excess
+    }
+
+    /// 99th percentile of the recent delay excess, in frames (0 if unknown).
+    fn jitter_p99_frames(&self) -> i64 {
+        let total: u32 = (0..HIST_BINS).map(|b| self.hist[0][b] as u32 + self.hist[1][b] as u32).sum();
+        if total < 100 {
+            return 0;
+        }
+        let allowed = total / 100;
+        let mut above = 0u32;
+        for b in (0..HIST_BINS).rev() {
+            above += self.hist[0][b] as u32 + self.hist[1][b] as u32;
+            if above > allowed {
+                return self.us_to_frames((b as i64 + 1) * HIST_BIN_US);
+            }
+        }
+        0
     }
 
     /// Index in `data` of frame `pos`, when its packet is present.
@@ -420,17 +478,21 @@ impl JitterBuffer {
         }
         let max = self.cfg.max_margin_frames as i64;
         let min = self.cfg.min_margin_frames as i64;
+        // The guard only absorbs bursts of underruns: it is capped at 10 ms
+        // and decays as fast as it grows, so rare spikes (already outside the
+        // p99) cost a short concealed gap instead of a permanent delay.
+        let step = (self.fpp / 2).max(24);
         if self.window_bad {
-            self.margin = (self.margin + (self.fpp / 2).max(24)).min(max);
+            self.guard = (self.guard + step).min(self.us_to_frames(10_000));
             self.quiet_frames = 0;
         } else {
             self.quiet_frames += self.window_acc;
-            // Calm for 2 s: try a bit less buffering.
-            if self.quiet_frames >= self.cfg.sample_rate as i64 * 2 {
-                self.margin = (self.margin - (self.fpp / 4).max(6)).max(min);
+            if self.quiet_frames >= self.cfg.sample_rate as i64 {
+                self.guard = (self.guard - step).max(0);
                 self.quiet_frames = 0;
             }
         }
+        self.margin = (min + self.jitter_p99_frames() + self.guard).clamp(min, max);
         if self.window_min == i64::MAX {
             // No packet in this window: nothing to measure.
             self.pending = 0;
@@ -598,6 +660,48 @@ mod tests {
             assert_eq!(jb.counters.underruns, 0, "{:?}", jb.counters);
             assert!(jb.counters.dropped_frames + jb.counters.inserted_frames > 100, "{:?}", jb.counters);
         }
+    }
+
+    /// Windows hands audio in 10 ms blocks: packets leave in clumps of 4,
+    /// plus one 25 ms network spike every 3 s. The margin must follow the
+    /// measured jitter (about 7.5 ms + spikes) and not pile up.
+    #[test]
+    fn margin_follows_measured_jitter() {
+        let mut jb = JitterBuffer::new(cfg());
+        let mut out = vec![0i16; 96];
+        let mut events: Vec<(u64, bool, u32)> = Vec::new();
+        for seq in 0..(60_000_000u64 / 2500) as u32 {
+            let cap = seq as u64 * 2500;
+            // Sent when its 10 ms block is complete.
+            let mut arrival = (cap / 10_000 + 1) * 10_000 + 300;
+            if cap % 3_000_000 < 10_000 {
+                arrival += 25_000;
+            }
+            events.push((arrival, true, seq));
+        }
+        let mut t = 1000u64;
+        while t < 60_000_000 {
+            events.push((t, false, 0));
+            t += 2000;
+        }
+        events.sort_by_key(|e| (e.0, !e.1));
+        let mut margins = Vec::new();
+        for (time, is_packet, seq) in events {
+            if is_packet {
+                let m = PacketMeta { capture_ts: seq as u64 * 2500, send_offset_us: 0, arrival: time };
+                jb.insert(seq, m, &packet(seq));
+            } else {
+                jb.read(&mut out, 96, time);
+                if time % 1_000_000 < 2000 {
+                    margins.push(jb.margin_frames());
+                }
+            }
+        }
+        let last = *margins.last().unwrap();
+        // 7.5 ms clump spread + 1 ms minimum = 408 frames; spikes are rare
+        // (1 %) so they barely count. Allow up to ~13 ms.
+        assert!(last < 13 * 48, "margin {last} frames, history {margins:?}");
+        assert!(last > 7 * 48, "margin {last}");
     }
 
     #[test]

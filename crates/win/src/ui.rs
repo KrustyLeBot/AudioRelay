@@ -634,15 +634,71 @@ fn prompt_password(wrong: bool) {
 // ---------------------------------------------------------------------------
 // Statistics window.
 
+const ID_COPY: usize = 1001;
+const COPY_BAR: i32 = 36;
+static STATUS_COPY: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Puts `text` on the clipboard (CF_UNICODETEXT).
+unsafe fn set_clipboard(hwnd: HWND, text: &str) -> bool {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    let w = wide(&text.replace("\r\n", "\n").replace('\n', "\r\n"));
+    if OpenClipboard(Some(hwnd)).is_err() {
+        return false;
+    }
+    let _ = EmptyClipboard();
+    let ok = match GlobalAlloc(GMEM_MOVEABLE, w.len() * 2) {
+        Ok(h) => {
+            let p = GlobalLock(h) as *mut u16;
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+                let _ = GlobalUnlock(h);
+                // 13 = CF_UNICODETEXT. The clipboard owns the memory now.
+                SetClipboardData(13, Some(HANDLE(h.0))).is_ok()
+            } else {
+                false
+            }
+        }
+        Err(_) => false,
+    };
+    let _ = CloseClipboard();
+    ok
+}
+
+/// Statistics + the end of the log, for pasting into a message.
+fn copy_report(hwnd: HWND) {
+    let Some(mut text) = with_ctx(|c| status_text(&c.app)) else { return };
+    let log = std::fs::read_to_string(crate::util::app_dir().join("audiorelay.log")).unwrap_or_default();
+    let lines: Vec<&str> = log.lines().collect();
+    text.push_str("\r\nJOURNAL (fin)\r\n");
+    for l in &lines[lines.len().saturating_sub(60)..] {
+        text.push_str(l);
+        text.push_str("\r\n");
+    }
+    let ok = unsafe { set_clipboard(hwnd, &text) };
+    if !ok {
+        message_box("Copie impossible (presse-papiers occupé). Réessayez.", false);
+    }
+}
+
 unsafe extern "system" fn status_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_SIZE => {
             let w = (lp.0 & 0xFFFF) as i32;
             let h = ((lp.0 >> 16) & 0xFFFF) as i32;
+            let copy = STATUS_COPY.load(Ordering::Relaxed);
+            if copy != 0 {
+                let _ = MoveWindow(HWND(copy as *mut _), 6, 4, 260, COPY_BAR - 8, true);
+            }
             let edit = STATUS_EDIT.load(Ordering::Relaxed);
             if edit != 0 {
-                let _ = MoveWindow(HWND(edit as *mut _), 0, 0, w, h, true);
+                let _ = MoveWindow(HWND(edit as *mut _), 0, COPY_BAR, w, (h - COPY_BAR).max(0), true);
             }
+            LRESULT(0)
+        }
+        WM_COMMAND if (wp.0 & 0xFFFF) == ID_COPY => {
+            copy_report(hwnd);
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -713,6 +769,23 @@ pub fn run(app: Arc<App>) {
         .unwrap_or_default();
         SendMessageW(status_edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
         STATUS_EDIT.store(status_edit.0 as isize, Ordering::Relaxed);
+        let copy_btn = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("BUTTON"),
+            w!("Copier (stats + journal)"),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            6,
+            4,
+            260,
+            COPY_BAR - 8,
+            Some(status_hwnd),
+            Some(HMENU(ID_COPY as isize as *mut _)),
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default();
+        SendMessageW(copy_btn, WM_SETFONT, Some(WPARAM(ui_font.0 as usize)), Some(LPARAM(1)));
+        STATUS_COPY.store(copy_btn.0 as isize, Ordering::Relaxed);
 
         let icons = [make_icon(IconColor::Green), make_icon(IconColor::Orange), make_icon(IconColor::Red), make_icon(IconColor::Grey)];
         let mut nid = NOTIFYICONDATAW {

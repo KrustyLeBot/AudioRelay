@@ -134,7 +134,7 @@ pub fn log(msg: &str) {
             if let Ok(mut l) = s.logs.lock() {
                 let secs = now_us() / 1_000_000;
                 l.push_back(format!("[{:02}:{:02}:{:02}] {msg}", secs / 3600 % 100, secs / 60 % 60, secs % 60));
-                while l.len() > 12 {
+                while l.len() > 25 {
                     l.pop_front();
                 }
             }
