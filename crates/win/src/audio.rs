@@ -62,6 +62,9 @@ pub struct Shared {
     /// (`cable_capture = 1`). Off: on VB-Cable, opening that side in
     /// exclusive mode silences the cable for the apps playing into it.
     pub cable_capture: AtomicBool,
+    /// Run the Game/Chat cables at the smallest engine period
+    /// (`low_latency_cables = 1`). Off by default (see open_keepalive).
+    pub low_latency_cables: AtomicBool,
 }
 
 pub(crate) struct ComGuard;
@@ -202,10 +205,13 @@ struct Loopback {
     low_latency: bool,
 }
 
-unsafe fn open_keepalive(dev: &IMMDevice) -> (Option<IAudioClient>, u32, bool) {
+unsafe fn open_keepalive(dev: &IMMDevice, low_latency: bool) -> (Option<IAudioClient>, u32, bool) {
     // IAudioClient3: ask the engine for its minimum period. All streams on
-    // the endpoint, including the game's, then run at that period.
-    if let Ok(c3) = dev.Activate::<IAudioClient3>(CLSCTX_ALL, None) {
+    // the endpoint, including the game's, then run at that period. Off by
+    // default: VB-Cable loses data at 128 frames (pull loss) and goes silent
+    // with small cable latencies, while loopback blocks stay at 10 ms.
+    if !low_latency {
+    } else if let Ok(c3) = dev.Activate::<IAudioClient3>(CLSCTX_ALL, None) {
         if let Ok(mix) = c3.GetMixFormat() {
             let (mut def, mut fund, mut min, mut max) = (0u32, 0u32, 0u32, 0u32);
             let rate = (*mix).nSamplesPerSec.max(1);
@@ -237,13 +243,13 @@ unsafe fn open_keepalive(dev: &IMMDevice) -> (Option<IAudioClient>, u32, bool) {
     (None, 10_000, false)
 }
 
-unsafe fn open_loopback(id: &str) -> windows::core::Result<Loopback> {
+unsafe fn open_loopback(id: &str, low_latency: bool) -> windows::core::Result<Loopback> {
     let dev = devices::device_by_id(id)?;
-    let (keep, period_us, low) = open_keepalive(&dev);
+    let (keep, period_us, low) = open_keepalive(&dev, low_latency);
     let base = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
-    // First choice: an IAudioClient3 loopback stream at the engine's minimum
+    // First choice (low-latency cables only): an IAudioClient3 loopback stream at the engine's minimum
     // period, so Windows hands over blocks of ~3 ms instead of 10 ms.
-    if let Ok(c3) = dev.Activate::<IAudioClient3>(CLSCTX_ALL, None) {
+    if let (true, Ok(c3)) = (low_latency, dev.Activate::<IAudioClient3>(CLSCTX_ALL, None)) {
         if let Ok(mix) = c3.GetMixFormat() {
             let (mut def, mut fund, mut min, mut max) = (0u32, 0u32, 0u32, 0u32);
             let f = describe(mix);
@@ -464,9 +470,10 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
         };
         // Chat is optional: without its own cable it is mixed into Game.
         let chat = devices::find(Role::Chat);
+        let low = sh.low_latency_cables.load(Ordering::Relaxed);
         let opened = unsafe {
-            open_loopback(&game.id).and_then(|g| match &chat {
-                Some(c) => open_loopback(&c.id).map(|c| (g, Some(c))),
+            open_loopback(&game.id, low).and_then(|g| match &chat {
+                Some(c) => open_loopback(&c.id, low).map(|c| (g, Some(c))),
                 None => Ok((g, None)),
             })
         };
