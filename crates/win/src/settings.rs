@@ -7,7 +7,9 @@ use windows::core::PCWSTR;
 use windows::Win32::System::Registry::*;
 
 const HEADER: &str = "AudioRelay (Windows). Edited by the app; safe to edit by hand when it is closed.
-server: optional fixed address of the Pi (empty = automatic discovery)";
+server: optional fixed address of the Pi (empty = automatic discovery)
+local_mode: 1 = when the headset is plugged into this PC, play there directly (no network)
+local_device: words in the headset's Windows name, comma-separated";
 
 pub struct Settings {
     pub cfg: Config,
@@ -30,6 +32,12 @@ impl Settings {
         if cfg.values.get("server").is_none() {
             cfg.set("server", "");
         }
+        if cfg.values.get("local_mode").is_none() {
+            cfg.set("local_mode", "1");
+        }
+        if cfg.get("local_device").is_none() {
+            cfg.set("local_device", "arctis");
+        }
         Settings { cfg }
     }
 
@@ -37,6 +45,14 @@ impl Settings {
         if let Err(e) = std::fs::write(Self::path(), self.cfg.to_text(HEADER)) {
             log(&format!("Cannot save settings: {e}"));
         }
+    }
+
+    pub fn local_mode(&self) -> bool {
+        self.cfg.get_bool("local_mode", true)
+    }
+
+    pub fn local_device(&self) -> String {
+        self.cfg.get("local_device").unwrap_or("arctis").to_string()
     }
 
     pub fn client_id(&self) -> u64 {

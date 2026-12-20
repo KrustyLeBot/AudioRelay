@@ -30,6 +30,7 @@ const ID_UPDATE: usize = 14;
 const ID_RENAME: usize = 15;
 const ID_LOG: usize = 16;
 const ID_SETUP_HELP: usize = 17;
+const ID_LOCAL: usize = 18;
 const ID_QUIT: usize = 19;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -151,6 +152,9 @@ fn make_icon(color: IconColor) -> HICON {
 }
 
 fn state_color(app: &App, state: &Option<State>) -> IconColor {
+    if app.audio.local_active.load(Ordering::Relaxed) {
+        return IconColor::Green;
+    }
     if app.link.paused.load(Ordering::Relaxed) {
         return IconColor::Grey;
     }
@@ -192,6 +196,19 @@ fn status_text(app: &App) -> String {
     let mut t = String::new();
     let state = u.state.clone().unwrap_or(State::Searching);
     t += &format!("AudioRelay {}   (rafraîchi toutes les 0,5 s)\r\n\r\n", audiorelay_core::version_string());
+    if app.audio.local_active.load(Ordering::Relaxed) {
+        t += &format!("MODE LOCAL        : casque branché sur ce PC ({})\r\n", a.local_headset);
+        t += "                    rien ne passe par le réseau\r\n";
+        if a.local_latency_us > 0 {
+            t += &format!("  Latence locale  : {}  (Windows → casque, capture comprise)\r\n", ms(a.local_latency_us));
+        }
+        t += &format!("  Coupures        : {}\r\n\r\n", a.local_underruns);
+    } else if !app.audio.local_enabled.load(Ordering::Relaxed) {
+        t += "Mode local        : désactivé (menu)\r\n";
+    }
+    if let Some(e) = &a.local_error {
+        t += &format!("  ⚠ {e}\r\n");
+    }
     t += &format!("Connexion         : {}\r\n", state.label());
     if let Some(d) = &u.discovered {
         t += &format!("Récepteur trouvé  : {d}\r\n");
@@ -264,6 +281,10 @@ fn tooltip(app: &App) -> String {
     let u = app.ui.lock().unwrap();
     let state = u.state.clone().unwrap_or(State::Searching);
     drop(u);
+    if app.audio.local_active.load(Ordering::Relaxed) {
+        let l = app.audio.status.lock().unwrap().local_latency_us;
+        return if l > 0 { format!("AudioRelay : casque sur ce PC, {:.0} ms", l as f64 / 1000.0) } else { "AudioRelay : casque sur ce PC".into() };
+    }
     if app.link.paused.load(Ordering::Relaxed) {
         return "AudioRelay : en pause".into();
     }
@@ -346,6 +367,11 @@ fn show_menu(hwnd: HWND) {
         let st = u.state.clone().unwrap_or(State::Searching).label();
         let hs = u.stats.as_ref().map(|s| if s.headset.is_empty() { "Casque : aucun".to_string() } else { format!("Casque : {}", s.headset) });
         drop(u);
+        if c.app.audio.local_active.load(Ordering::Relaxed) {
+            let l = c.app.audio.status.lock().unwrap().local_latency_us;
+            let lat = (l > 0).then(|| l as f64 / 1000.0);
+            return (c.app.clone(), "Mode local : casque sur ce PC".to_string(), lat, None);
+        }
         (c.app.clone(), st, c.app.latency_ms(), hs)
     }) else {
         return;
@@ -367,6 +393,8 @@ fn show_menu(hwnd: HWND) {
         add(MF_STRING, ID_STATS, "Statistiques…");
         let paused = app.link.paused.load(Ordering::Relaxed);
         add(MF_STRING | if paused { MF_CHECKED } else { MF_UNCHECKED }, ID_PAUSE, "Pause");
+        let local = app.audio.local_enabled.load(Ordering::Relaxed);
+        add(MF_STRING | if local { MF_CHECKED } else { MF_UNCHECKED }, ID_LOCAL, "Mode local (casque branché sur ce PC)");
         let auto = settings::autostart_enabled();
         add(MF_STRING | if auto { MF_CHECKED } else { MF_UNCHECKED }, ID_AUTOSTART, "Démarrage automatique");
         add(MF_STRING, ID_PASSWORD, "Mot de passe du récepteur…");
@@ -402,6 +430,17 @@ fn on_command(hwnd: HWND, id: usize) {
             });
         }
         ID_AUTOSTART => settings::set_autostart(!settings::autostart_enabled()),
+        ID_LOCAL => {
+            with_ctx(|c| {
+                let on = !c.app.audio.local_enabled.load(Ordering::Relaxed);
+                c.app.audio.local_enabled.store(on, Ordering::Relaxed);
+                let mut s = c.app.settings.lock().unwrap();
+                s.cfg.set("local_mode", if on { "1" } else { "0" });
+                s.save();
+                drop(s);
+                refresh(c);
+            });
+        }
         ID_PASSWORD => prompt_password(false),
         ID_SETUP_HELP => message_box(&help_text(), false),
         ID_RENAME => {

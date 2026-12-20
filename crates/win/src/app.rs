@@ -201,6 +201,9 @@ pub fn main() {
         stop: AtomicBool::new(false),
         status: Mutex::new(audio::AudioStatus::default()),
         mic_rate: AtomicU32::new(proto::SAMPLE_RATE),
+        local_enabled: AtomicBool::new(settings.local_mode()),
+        local_active: AtomicBool::new(false),
+        local_filter: Mutex::new(settings.local_device()),
     });
     let manual = settings.cfg.get("server").and_then(discovery::parse_manual);
     let client_id = settings.client_id();
@@ -214,6 +217,9 @@ pub fn main() {
     });
 
     let (mic_tx, mic_rx) = spsc::channel(128);
+    // Local mode: capture → headset on this PC, headset mic → mic thread.
+    let (local_tx, local_rx) = spsc::channel(256);
+    let (local_mic_tx, local_mic_rx) = spsc::channel(256);
 
     // Network.
     {
@@ -249,9 +255,14 @@ pub fn main() {
     // Audio.
     {
         let a = audio.clone();
-        std::thread::Builder::new().name("capture".into()).spawn(move || audio::capture_thread(a)).expect("capture thread");
+        std::thread::Builder::new().name("capture".into()).spawn(move || audio::capture_thread(a, local_tx)).expect("capture thread");
         let a = audio.clone();
-        std::thread::Builder::new().name("mic".into()).spawn(move || audio::mic_thread(a, mic_rx)).expect("mic thread");
+        std::thread::Builder::new().name("mic".into()).spawn(move || audio::mic_thread(a, mic_rx, local_mic_rx)).expect("mic thread");
+        let a = audio.clone();
+        std::thread::Builder::new()
+            .name("local".into())
+            .spawn(move || crate::local::local_thread(a, local_rx, local_mic_tx))
+            .expect("local thread");
     }
 
     ui::run(app.clone());

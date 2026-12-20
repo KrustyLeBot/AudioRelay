@@ -152,6 +152,24 @@ One exe, no installer.
 - If the Pi is unreachable, the virtual outputs still accept audio (it is
   dropped) and the microphone is silent. Nothing switches on the Windows side.
 
+### Local mode (headset dongle plugged into the PC)
+
+When the headset's USB dongle is plugged into the PC instead of the receiver,
+AudioRelay notices it within a second and plays the Game/Chat cables straight
+on the headset (Game on the headset's Game output, Chat on its Chat output),
+and the headset microphone into the virtual microphone. Nothing goes over the
+network and no setting changes in Windows or Discord. Unplug the dongle and it
+goes back to the receiver by itself (Windows defaults are put back on the
+cables, in case Windows moved them to the headset).
+
+- On by default; tray menu *Mode local (casque branché sur ce PC)* turns it
+  off or on (`local_mode` in `config.ini`).
+- The headset is found by name: `local_device = arctis` (comma-separated
+  words; change it for another headset).
+- Latency: the loopback capture (~10 ms blocks, the VB-Cable floor) plus the
+  headset output at the smallest Windows engine period. Shown in
+  *Statistiques…* (*Latence locale*) and in the tooltip.
+
 ## Raspberry Pi: `audiorelay`
 
 ```
@@ -283,7 +301,7 @@ say which side to update.
 ```
 crates/core   protocol, auth, jitter buffer, clock sync, discovery, PC connection loop (shared)
 crates/pi     Raspberry Pi server: raw ALSA, headset detection, service, install/update/status
-crates/win    Windows app: WASAPI capture/playback, VB-Audio devices, tray UI
+crates/win    Windows app: WASAPI capture/playback, VB-Audio devices, local mode, tray UI
 crates/android native part of the Android receiver: AAudio, JNI, engine simulator
 android/      Android app (Java UI and service, manifest, test signing key)
 scripts/      end-to-end latency test, APK build

@@ -18,7 +18,7 @@ use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FO
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
 use windows::Win32::System::Threading::{AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, WaitForMultipleObjects};
 
-const RATE: u32 = proto::SAMPLE_RATE;
+pub(crate) const RATE: u32 = proto::SAMPLE_RATE;
 
 /// What the audio threads report to the UI.
 #[derive(Default, Clone)]
@@ -37,6 +37,12 @@ pub struct AudioStatus {
     pub capture_chunk_us: u32,
     /// Microphone: receiver capture → ready to play in the virtual mic (µs).
     pub mic_latency_us: u32,
+    /// Local mode: headset name ("" when off).
+    pub local_headset: String,
+    /// Local mode: capture → plays in the headset (µs).
+    pub local_latency_us: u32,
+    pub local_underruns: u32,
+    pub local_error: Option<String>,
 }
 
 pub struct Shared {
@@ -44,11 +50,17 @@ pub struct Shared {
     pub stop: AtomicBool,
     pub status: Mutex<AudioStatus>,
     pub mic_rate: AtomicU32,
+    /// Local mode allowed (tray menu, saved in config.ini).
+    pub local_enabled: AtomicBool,
+    /// Local mode running: the headset is on this PC, audio skips the network.
+    pub local_active: AtomicBool,
+    /// Comma-separated words that identify the headset ("arctis").
+    pub local_filter: Mutex<String>,
 }
 
-struct ComGuard;
+pub(crate) struct ComGuard;
 impl ComGuard {
-    fn new() -> ComGuard {
+    pub(crate) fn new() -> ComGuard {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
@@ -61,9 +73,9 @@ impl Drop for ComGuard {
     }
 }
 
-struct Mmcss(HANDLE);
+pub(crate) struct Mmcss(HANDLE);
 impl Mmcss {
-    fn pro_audio() -> Option<Mmcss> {
+    pub(crate) fn pro_audio() -> Option<Mmcss> {
         let mut idx = 0u32;
         let name = wide("Pro Audio");
         unsafe { AvSetMmThreadCharacteristicsW(PCWSTR(name.as_ptr()), &mut idx).ok().map(Mmcss) }
@@ -77,9 +89,9 @@ impl Drop for Mmcss {
     }
 }
 
-struct Event(HANDLE);
+pub(crate) struct Event(pub(crate) HANDLE);
 impl Event {
-    fn new() -> windows::core::Result<Event> {
+    pub(crate) fn new() -> windows::core::Result<Event> {
         unsafe { CreateEventW(None, false, false, PCWSTR::null()).map(Event) }
     }
 }
@@ -91,7 +103,7 @@ impl Drop for Event {
     }
 }
 
-fn pcm16(channels: u16, rate: u32) -> WAVEFORMATEX {
+pub(crate) fn pcm16(channels: u16, rate: u32) -> WAVEFORMATEX {
     WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_PCM as u16,
         nChannels: channels,
@@ -104,7 +116,7 @@ fn pcm16(channels: u16, rate: u32) -> WAVEFORMATEX {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum SampleKind {
+pub(crate) enum SampleKind {
     I16,
     F32,
     I32,
@@ -112,14 +124,14 @@ enum SampleKind {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Fmt {
-    kind: SampleKind,
-    channels: usize,
-    rate: u32,
-    block: usize,
+pub(crate) struct Fmt {
+    pub(crate) kind: SampleKind,
+    pub(crate) channels: usize,
+    pub(crate) rate: u32,
+    pub(crate) block: usize,
 }
 
-unsafe fn describe(f: *const WAVEFORMATEX) -> Fmt {
+pub(crate) unsafe fn describe(f: *const WAVEFORMATEX) -> Fmt {
     let w = &*f;
     let mut tag = w.wFormatTag as u32;
     let mut float = tag == WAVE_FORMAT_IEEE_FLOAT;
@@ -155,7 +167,7 @@ fn soft_clip(v: f32) -> f32 {
 
 /// Reads frame `f`, channel `c` (clamped to the available channels) as i16.
 #[inline]
-unsafe fn sample(data: *const u8, fmt: &Fmt, f: usize, c: usize) -> i16 {
+pub(crate) unsafe fn sample(data: *const u8, fmt: &Fmt, f: usize, c: usize) -> i16 {
     let c = c.min(fmt.channels - 1);
     let p = data.add(f * fmt.block);
     match fmt.kind {
@@ -344,7 +356,8 @@ unsafe fn drain(lb: &Loopback, ring: &mut Ring, mono: bool) -> windows::core::Re
     }
 }
 
-pub fn capture_thread(sh: Arc<Shared>) {
+/// `local` receives the packets while the local mode is running.
+pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
     let _com = ComGuard::new();
     let _mm = Mmcss::pro_audio();
     if _mm.is_none() {
@@ -353,6 +366,7 @@ pub fn capture_thread(sh: Arc<Shared>) {
     let mut buf = [0u8; proto::MAX_PACKET];
     let mut pkt = vec![0i16; 4096 * 3];
     let mut seq: u32 = 0;
+    let mut local_seq: u32 = 0;
     let mut sent: u64 = 0;
 
     while !sh.stop.load(Ordering::Relaxed) {
@@ -432,7 +446,8 @@ pub fn capture_thread(sh: Arc<Shared>) {
                     break Some(e);
                 }
             }
-            let fpp = sh.link.frames_per_packet();
+            let is_local = sh.local_active.load(Ordering::Relaxed);
+            let fpp = if is_local { crate::local::FRAMES_PER_PACKET } else { sh.link.frames_per_packet() };
             if fpp == 0 {
                 // Not connected: keep the rings short.
                 let gf = game_ring.frames();
@@ -466,7 +481,15 @@ pub fn capture_thread(sh: Arc<Shared>) {
                     frames: fpp as u16,
                     sample_rate: RATE,
                 };
-                if sh.link.send_audio(&mut buf, &h, &pkt[..fpp * 3]) {
+                if is_local {
+                    if let Some(slot) = local.slot() {
+                        let h = AudioHeader { seq: local_seq, ..h };
+                        slot.len = proto::write_audio(&mut slot.data, proto::Kind::Audio, 0, &h, &pkt[..fpp * 3]);
+                        slot.arrival = now;
+                        local.commit();
+                        local_seq = local_seq.wrapping_add(1);
+                    }
+                } else if sh.link.send_audio(&mut buf, &h, &pkt[..fpp * 3]) {
                     seq = seq.wrapping_add(1);
                     sent += 1;
                 }
@@ -494,7 +517,7 @@ fn set_capture_error(sh: &Shared, e: Option<String>) {
     sh.status.lock().unwrap().capture_error = e;
 }
 
-fn sleep_unless_stopped(sh: &Shared, ms: u64) {
+pub(crate) fn sleep_unless_stopped(sh: &Shared, ms: u64) {
     let mut t = 0;
     while t < ms && !sh.stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(50));
@@ -603,7 +626,9 @@ unsafe fn open_mic_out(id: &str, rate: u32) -> windows::core::Result<MicOut> {
     Ok(MicOut { client, render, event, buffer_frames, period_frames: period_frames.max(1), fmt: describe(&fmt), _capture_keepalive: cap_keep })
 }
 
-pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer) {
+/// Plays the microphone into the virtual cable: from the network (`queue`)
+/// or, in local mode, from the headset on this PC (`local`).
+pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer, mut local: spsc::Consumer) {
     let _com = ComGuard::new();
     let _mm = Mmcss::pro_audio();
     let mut jb: Option<JitterBuffer> = None;
@@ -614,6 +639,7 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer) {
             sh.status.lock().unwrap().mic_error = Some("VB-CABLE introuvable : installez-le (voir le README)".into());
             // Keep the queue empty meanwhile.
             queue.drain(|_| {});
+            local.drain(|_| {});
             sleep_unless_stopped(&sh, 5000);
             continue;
         };
@@ -636,6 +662,7 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer) {
         // Keep about two engine periods queued.
         let target = (out.period_frames * 2).min(out.buffer_frames);
         let (mut mic_lat_sum, mut mic_lat_n) = (0i64, 0i64);
+        let mut was_local = sh.local_active.load(Ordering::Relaxed);
         let err: Option<windows::core::Error> = loop {
             if sh.stop.load(Ordering::Relaxed) {
                 break None;
@@ -643,9 +670,16 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer) {
             unsafe {
                 let _ = WaitForMultipleObjects(&[out.event.0], false, 20);
             }
-            // Incoming microphone packets.
+            // Incoming microphone packets, from the network or the local headset.
+            let is_local = sh.local_active.load(Ordering::Relaxed);
+            if is_local != was_local {
+                was_local = is_local;
+                jb = None;
+            }
+            let (src, other) = if is_local { (&mut local, &mut queue) } else { (&mut queue, &mut local) };
+            other.drain(|_| {});
             let mut reopen = false;
-            queue.drain(|d| {
+            src.drain(|d| {
                 let Ok((_, mut r)) = proto::read_header(&d.data[..d.len]) else { return };
                 let Ok((h, payload)) = proto::read_audio(&mut r) else { return };
                 if h.channels != 1 {
@@ -658,7 +692,8 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer) {
                 }
                 let need_new = jb.as_ref().is_none_or(|j| j.config().frames_per_packet != h.frames as usize || j.config().sample_rate != h.sample_rate);
                 if need_new {
-                    jb = Some(JitterBuffer::new(JitterConfig::new(1, h.frames as usize, h.sample_rate, 2_000)));
+                    let min_us = if is_local { 1_000 } else { 2_000 };
+                    jb = Some(JitterBuffer::new(JitterConfig::new(1, h.frames as usize, h.sample_rate, min_us)));
                 }
                 let meta = PacketMeta { capture_ts: h.capture_ts, send_offset_us: h.send_offset_us, arrival: d.arrival };
                 jb.as_mut().unwrap().insert(h.seq, meta, payload);
@@ -680,8 +715,9 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer) {
                 Some(j) => {
                     let now = now_us();
                     let info = j.read(&mut scratch[..n], n, now);
-                    if let (Some(m), true) = (info.meta, sh.link.offset_valid.load(Ordering::Relaxed)) {
-                        let off = sh.link.offset_us.load(Ordering::Relaxed);
+                    // Local packets carry this PC's clock: no offset.
+                    if let (Some(m), true) = (info.meta, is_local || sh.link.offset_valid.load(Ordering::Relaxed)) {
+                        let off = if is_local { 0 } else { sh.link.offset_us.load(Ordering::Relaxed) };
                         let captured = m.capture_ts as i64 - off + info.frame_offset as i64 * 1_000_000 / rate as i64;
                         let plays = now as i64 + padding as i64 * 1_000_000 / rate as i64;
                         let lat = plays - captured;

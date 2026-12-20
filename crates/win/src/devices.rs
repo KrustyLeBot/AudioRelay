@@ -173,6 +173,41 @@ pub fn find_game() -> Option<Endpoint> {
     find(Role::Game).or_else(|| find(Role::GameAlt))
 }
 
+/// A headset plugged straight into this PC (passthrough / local mode).
+#[derive(Debug, Clone)]
+pub struct LocalHeadset {
+    pub game: Endpoint,
+    /// Separate chat output (the Arctis "Chat" channel), if any.
+    pub chat: Option<Endpoint>,
+    pub mic: Option<Endpoint>,
+}
+
+/// Picks the local headset among `eps`: endpoints whose name contains one of
+/// the comma-separated `filter` words (default "arctis"), never a VB cable.
+pub fn pick_local(eps: &[Endpoint], filter: &str) -> Option<LocalHeadset> {
+    let words: Vec<String> = filter.split(',').map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect();
+    let matches = |e: &Endpoint| {
+        let n = format!("{} | {}", e.desc, e.name).to_lowercase();
+        classify(e).is_none() && !n.contains("vb-audio") && words.iter().any(|w| n.contains(w.as_str()))
+    };
+    let lower = |e: &Endpoint| format!("{} | {}", e.desc, e.name).to_lowercase();
+    let outs: Vec<&Endpoint> = eps.iter().filter(|e| e.render && matches(e)).collect();
+    let ins: Vec<&Endpoint> = eps.iter().filter(|e| !e.render && matches(e)).collect();
+    let chat = outs.iter().find(|e| lower(e).contains("chat")).map(|e| (*e).clone());
+    let game = outs
+        .iter()
+        .find(|e| lower(e).contains("game"))
+        .or_else(|| outs.iter().find(|e| Some(&e.id) != chat.as_ref().map(|c| &c.id)))
+        .or(outs.first())
+        .map(|e| (*e).clone())?;
+    let chat = chat.filter(|c| c.id != game.id);
+    Some(LocalHeadset { game, chat, mic: ins.first().map(|e| (*e).clone()) })
+}
+
+pub fn find_local(filter: &str) -> Option<LocalHeadset> {
+    pick_local(&list(), filter)
+}
+
 pub fn device_by_id(id: &str) -> windows::core::Result<IMMDevice> {
     let en = enumerator()?;
     let w = wide(id);
@@ -356,5 +391,29 @@ mod tests {
         assert_eq!(classify(&ep("CABLE In 16ch (VB-Audio Virtual Cable)", "CABLE In 16ch", true)), None);
         assert_eq!(classify(&ep("CABLE-A In 16ch (VB-Audio Virtual Cable A)", "CABLE-A In 16ch", true)), None);
         assert_eq!(classify(&ep("CABLE-B In 16ch (VB-Audio Virtual Cable B)", "CABLE-B In 16ch", true)), None);
+    }
+
+    #[test]
+    fn finds_local_arctis() {
+        let mut eps = vec![
+            ep("CABLE-A Input (VB-Audio Cable A)", "CABLE-A Input", true),
+            ep("Haut-parleurs (Realtek(R) Audio)", "Haut-parleurs", true),
+            ep("Casque pour communication (SteelSeries Arctis 7 Chat)", "Casque pour communication", true),
+            ep("Haut-parleurs (SteelSeries Arctis 7 Game)", "Haut-parleurs", true),
+            ep("Microphone (SteelSeries Arctis 7 Chat)", "Microphone", false),
+        ];
+        for (i, e) in eps.iter_mut().enumerate() {
+            e.id = i.to_string();
+        }
+        let h = pick_local(&eps, "arctis").unwrap();
+        assert_eq!(h.game.id, "3");
+        assert_eq!(h.chat.unwrap().id, "2");
+        assert_eq!(h.mic.unwrap().id, "4");
+        assert!(pick_local(&eps[..2], "arctis").is_none());
+        // One output only: it is Game, no separate Chat.
+        let h = pick_local(&eps[..3], "arctis").unwrap();
+        assert_eq!(h.game.id, "2");
+        assert!(h.chat.is_none());
+        assert!(pick_local(&eps, "").is_none());
     }
 }

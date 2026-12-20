@@ -11,6 +11,8 @@ mod audio;
 #[cfg(windows)]
 mod devices;
 #[cfg(windows)]
+mod local;
+#[cfg(windows)]
 mod settings;
 #[cfg(windows)]
 mod ui;
