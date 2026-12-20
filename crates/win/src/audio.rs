@@ -1,0 +1,556 @@
+//! WASAPI capture of Game/Chat (loopback) and microphone playback.
+
+use crate::devices::{self, Role};
+use crate::util::{log, now_us, wide};
+use audiorelay_core::client::Link;
+use audiorelay_core::jitter::{JitterBuffer, JitterConfig, PacketMeta};
+use audiorelay_core::proto::{self, AudioHeader};
+use audiorelay_core::spsc;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Media::Audio::*;
+use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
+use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT};
+use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
+use windows::Win32::System::Threading::{AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, WaitForMultipleObjects};
+
+const RATE: u32 = proto::SAMPLE_RATE;
+
+/// What the audio threads report to the UI.
+#[derive(Default, Clone)]
+pub struct AudioStatus {
+    pub game: String,
+    pub chat: String,
+    pub mic: String,
+    /// Windows engine period on the Game endpoint (µs).
+    pub engine_period_us: u32,
+    pub low_latency: bool,
+    pub capture_error: Option<String>,
+    pub mic_error: Option<String>,
+    pub packets_sent: u64,
+    pub mic_fill_us: u32,
+}
+
+pub struct Shared {
+    pub link: Arc<Link>,
+    pub stop: AtomicBool,
+    pub status: Mutex<AudioStatus>,
+    pub mic_rate: AtomicU32,
+}
+
+struct ComGuard;
+impl ComGuard {
+    fn new() -> ComGuard {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        ComGuard
+    }
+}
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+struct Mmcss(HANDLE);
+impl Mmcss {
+    fn pro_audio() -> Option<Mmcss> {
+        let mut idx = 0u32;
+        let name = wide("Pro Audio");
+        unsafe { AvSetMmThreadCharacteristicsW(PCWSTR(name.as_ptr()), &mut idx).ok().map(Mmcss) }
+    }
+}
+impl Drop for Mmcss {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = AvRevertMmThreadCharacteristics(self.0);
+        }
+    }
+}
+
+struct Event(HANDLE);
+impl Event {
+    fn new() -> windows::core::Result<Event> {
+        unsafe { CreateEventW(None, false, false, PCWSTR::null()).map(Event) }
+    }
+}
+impl Drop for Event {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+fn pcm16(channels: u16, rate: u32) -> WAVEFORMATEX {
+    WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_PCM as u16,
+        nChannels: channels,
+        nSamplesPerSec: rate,
+        nAvgBytesPerSec: rate * channels as u32 * 2,
+        nBlockAlign: channels * 2,
+        wBitsPerSample: 16,
+        cbSize: 0,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SampleKind {
+    I16,
+    F32,
+    I32,
+    I24,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Fmt {
+    kind: SampleKind,
+    channels: usize,
+    rate: u32,
+    block: usize,
+}
+
+unsafe fn describe(f: *const WAVEFORMATEX) -> Fmt {
+    let w = &*f;
+    let mut tag = w.wFormatTag as u32;
+    let mut float = tag == WAVE_FORMAT_IEEE_FLOAT;
+    if tag == WAVE_FORMAT_EXTENSIBLE {
+        let ext = &*(f as *const WAVEFORMATEXTENSIBLE);
+        let sub = ext.SubFormat;
+        float = sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+        tag = if float { WAVE_FORMAT_IEEE_FLOAT } else { WAVE_FORMAT_PCM };
+    }
+    let _ = tag;
+    let kind = match (float, w.wBitsPerSample) {
+        (true, _) => SampleKind::F32,
+        (false, 16) => SampleKind::I16,
+        (false, 24) => SampleKind::I24,
+        _ => SampleKind::I32,
+    };
+    Fmt { kind, channels: w.nChannels as usize, rate: w.nSamplesPerSec, block: w.nBlockAlign as usize }
+}
+
+/// Reads frame `f`, channel `c` (clamped to the available channels) as i16.
+#[inline]
+unsafe fn sample(data: *const u8, fmt: &Fmt, f: usize, c: usize) -> i16 {
+    let c = c.min(fmt.channels - 1);
+    let p = data.add(f * fmt.block);
+    match fmt.kind {
+        SampleKind::I16 => *(p as *const i16).add(c),
+        SampleKind::F32 => {
+            let v = *(p as *const f32).add(c);
+            (v.clamp(-1.0, 1.0) * 32767.0) as i16
+        }
+        SampleKind::I32 => (*(p as *const i32).add(c) >> 16) as i16,
+        SampleKind::I24 => {
+            let b = p.add(c * 3);
+            i16::from_le_bytes([*b.add(1), *b.add(2)])
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Capture side.
+
+struct Loopback {
+    client: IAudioClient,
+    capture: IAudioCaptureClient,
+    event: Event,
+    fmt: Fmt,
+    /// Low-latency silent render stream that keeps the endpoint's engine
+    /// running at its smallest period (and loopback flowing in silence).
+    _keepalive: Option<IAudioClient>,
+    engine_period_us: u32,
+    low_latency: bool,
+}
+
+unsafe fn open_keepalive(dev: &IMMDevice) -> (Option<IAudioClient>, u32, bool) {
+    // IAudioClient3: ask the engine for its minimum period. All streams on
+    // the endpoint, including the game's, then run at that period.
+    if let Ok(c3) = dev.Activate::<IAudioClient3>(CLSCTX_ALL, None) {
+        if let Ok(mix) = c3.GetMixFormat() {
+            let (mut def, mut fund, mut min, mut max) = (0u32, 0u32, 0u32, 0u32);
+            let rate = (*mix).nSamplesPerSec.max(1);
+            if c3.GetSharedModeEnginePeriod(mix, &mut def, &mut fund, &mut min, &mut max).is_ok() && min > 0 {
+                if c3.InitializeSharedAudioStream(0, min, mix, None).is_ok() && c3.Start().is_ok() {
+                    CoTaskMemFree(Some(mix as *const _));
+                    let us = (min as u64 * 1_000_000 / rate as u64) as u32;
+                    log(&format!("Low-latency engine period: {min} frames ({us} µs), default {def}"));
+                    use windows::core::Interface;
+                    return (c3.cast::<IAudioClient>().ok(), us, min < def);
+                }
+            }
+            CoTaskMemFree(Some(mix as *const _));
+        }
+    }
+    // Fallback: plain shared stream, default engine period.
+    if let Ok(c) = dev.Activate::<IAudioClient>(CLSCTX_ALL, None) {
+        let mut def = 0i64;
+        let _ = c.GetDevicePeriod(Some(&mut def), None);
+        if let Ok(mix) = c.GetMixFormat() {
+            if c.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 0, 0, mix, None).is_ok() && c.Start().is_ok() {
+                CoTaskMemFree(Some(mix as *const _));
+                return (Some(c), (def / 10) as u32, false);
+            }
+            CoTaskMemFree(Some(mix as *const _));
+        }
+        return (None, (def / 10) as u32, false);
+    }
+    (None, 10_000, false)
+}
+
+unsafe fn open_loopback(id: &str) -> windows::core::Result<Loopback> {
+    let dev = devices::device_by_id(id)?;
+    let (keep, period_us, low) = open_keepalive(&dev);
+    let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
+    let want = pcm16(2, RATE);
+    let base = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+    let fmt = match client.Initialize(
+        AUDCLNT_SHAREMODE_SHARED,
+        base | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+        200_000,
+        0,
+        &want,
+        None,
+    ) {
+        Ok(()) => describe(&want),
+        Err(e) => {
+            log(&format!("Loopback with conversion refused ({e}); using the mix format"));
+            let mix = client.GetMixFormat()?;
+            let f = describe(mix);
+            let r = client.Initialize(AUDCLNT_SHAREMODE_SHARED, base, 200_000, 0, mix, None);
+            CoTaskMemFree(Some(mix as *const _));
+            r?;
+            if f.rate != RATE {
+                return Err(windows::core::Error::new(
+                    windows::Win32::Foundation::E_FAIL,
+                    format!("format {} Hz : réglez le périphérique sur 48000 Hz", f.rate),
+                ));
+            }
+            f
+        }
+    };
+    let event = Event::new()?;
+    client.SetEventHandle(event.0)?;
+    let capture: IAudioCaptureClient = client.GetService()?;
+    client.Start()?;
+    Ok(Loopback { client, capture, event, fmt, _keepalive: keep, engine_period_us: period_us, low_latency: low })
+}
+
+/// Interleaved ring with the capture time of its first frame.
+struct Ring {
+    data: VecDeque<i16>,
+    channels: usize,
+    head_ts: u64,
+}
+
+impl Ring {
+    fn new(channels: usize) -> Ring {
+        Ring { data: VecDeque::with_capacity(RATE as usize * channels), channels, head_ts: 0 }
+    }
+    fn frames(&self) -> usize {
+        self.data.len() / self.channels
+    }
+    fn drop_front(&mut self, frames: usize) {
+        let n = (frames * self.channels).min(self.data.len());
+        self.data.drain(..n);
+        self.head_ts += frames as u64 * 1_000_000 / RATE as u64;
+    }
+}
+
+/// Drains one loopback stream into a ring. Returns false if the device is gone.
+unsafe fn drain(lb: &Loopback, ring: &mut Ring, mono: bool) -> windows::core::Result<()> {
+    loop {
+        let n = lb.capture.GetNextPacketSize()?;
+        if n == 0 {
+            return Ok(());
+        }
+        let mut data: *mut u8 = std::ptr::null_mut();
+        let mut frames = 0u32;
+        let mut flags = 0u32;
+        let mut qpc = 0u64;
+        lb.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
+        let frames = frames as usize;
+        let silent = flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null();
+        let ts = if qpc > 0 { qpc / 10 } else { now_us() };
+        // Timestamp of the ring head, derived from this packet's timestamp.
+        let before = ring.frames() as u64;
+        ring.head_ts = ts.saturating_sub(before * 1_000_000 / RATE as u64);
+        for f in 0..frames {
+            let (l, r) = if silent { (0, 0) } else { (sample(data, &lb.fmt, f, 0), sample(data, &lb.fmt, f, 1)) };
+            if mono {
+                ring.data.push_back(((l as i32 + r as i32) / 2) as i16);
+            } else {
+                ring.data.push_back(l);
+                ring.data.push_back(r);
+            }
+        }
+        lb.capture.ReleaseBuffer(frames as u32)?;
+        // Never keep more than 100 ms (Pi unreachable, etc.).
+        let max = RATE as usize / 10;
+        if ring.frames() > max {
+            let extra = ring.frames() - max;
+            ring.drop_front(extra);
+        }
+    }
+}
+
+pub fn capture_thread(sh: Arc<Shared>) {
+    let _com = ComGuard::new();
+    let _mm = Mmcss::pro_audio();
+    if _mm.is_none() {
+        log("MMCSS Pro Audio unavailable for capture thread");
+    }
+    let mut buf = [0u8; proto::MAX_PACKET];
+    let mut pkt = vec![0i16; 4096 * 3];
+    let mut seq: u32 = 0;
+    let mut sent: u64 = 0;
+
+    while !sh.stop.load(Ordering::Relaxed) {
+        let (Some(game), Some(chat)) = (devices::find(Role::Game), devices::find(Role::Chat)) else {
+            set_capture_error(&sh, Some("VB-CABLE A+B introuvable : installez-le (voir le README)".into()));
+            sleep_unless_stopped(&sh, 5000);
+            continue;
+        };
+        let opened = unsafe { open_loopback(&game.id).and_then(|g| open_loopback(&chat.id).map(|c| (g, c))) };
+        let (g, c) = match opened {
+            Ok(v) => v,
+            Err(e) => {
+                log(&format!("Cannot open capture: {e}"));
+                set_capture_error(&sh, Some(format!("Capture impossible : {}", e.message())));
+                sleep_unless_stopped(&sh, 3000);
+                continue;
+            }
+        };
+        log(&format!("Capturing Game='{}' ({:?}) Chat='{}' ({:?})", game.name, g.fmt, chat.name, c.fmt));
+        {
+            let mut st = sh.status.lock().unwrap();
+            st.game = game.name.clone();
+            st.chat = chat.name.clone();
+            st.engine_period_us = g.engine_period_us;
+            st.low_latency = g.low_latency;
+            st.capture_error = None;
+        }
+        // Capture latency reported to the Pi: one engine period of mixing
+        // before the loopback tap.
+        sh.link.capture_us.store(g.engine_period_us, Ordering::Relaxed);
+
+        let mut game_ring = Ring::new(2);
+        let mut chat_ring = Ring::new(1);
+        let events = [g.event.0, c.event.0];
+        let err = loop {
+            if sh.stop.load(Ordering::Relaxed) {
+                break None;
+            }
+            // Events may not fire for loopback on old builds: also poll.
+            unsafe {
+                let _ = WaitForMultipleObjects(&events, false, 3);
+            }
+            if let Err(e) = unsafe { drain(&g, &mut game_ring, false) } {
+                break Some(e);
+            }
+            if let Err(e) = unsafe { drain(&c, &mut chat_ring, true) } {
+                break Some(e);
+            }
+            let fpp = sh.link.frames_per_packet();
+            if fpp == 0 {
+                // Not connected: keep the rings short.
+                let gf = game_ring.frames();
+                game_ring.drop_front(gf);
+                let cf = chat_ring.frames();
+                chat_ring.drop_front(cf);
+                continue;
+            }
+            // Keep Chat aligned with Game: bounded backlog.
+            if chat_ring.frames() > game_ring.frames() + 2 * fpp {
+                let extra = chat_ring.frames() - game_ring.frames() - fpp;
+                chat_ring.drop_front(extra);
+            }
+            while game_ring.frames() >= fpp {
+                let ts = game_ring.head_ts;
+                let chat_avail = chat_ring.frames().min(fpp);
+                for f in 0..fpp {
+                    pkt[3 * f] = game_ring.data[2 * f];
+                    pkt[3 * f + 1] = game_ring.data[2 * f + 1];
+                    pkt[3 * f + 2] = if f < chat_avail { chat_ring.data[f] } else { 0 };
+                }
+                game_ring.drop_front(fpp);
+                chat_ring.drop_front(chat_avail);
+                let now = now_us();
+                let h = AudioHeader {
+                    seq,
+                    capture_ts: ts,
+                    send_offset_us: now.saturating_sub(ts).min(u16::MAX as u64) as u16,
+                    codec: proto::Codec::Pcm16 as u8,
+                    channels: proto::UPSTREAM_CHANNELS as u8,
+                    frames: fpp as u16,
+                    sample_rate: RATE,
+                };
+                if sh.link.send_audio(&mut buf, &h, &pkt[..fpp * 3]) {
+                    seq = seq.wrapping_add(1);
+                    sent += 1;
+                }
+            }
+            if sent % 400 == 0 {
+                if let Ok(mut st) = sh.status.try_lock() {
+                    st.packets_sent = sent;
+                }
+            }
+        };
+        unsafe {
+            let _ = g.client.Stop();
+            let _ = c.client.Stop();
+        }
+        if let Some(e) = err {
+            log(&format!("Capture stopped: {e}; reopening"));
+            sleep_unless_stopped(&sh, 500);
+        }
+    }
+}
+
+fn set_capture_error(sh: &Shared, e: Option<String>) {
+    sh.status.lock().unwrap().capture_error = e;
+}
+
+fn sleep_unless_stopped(sh: &Shared, ms: u64) {
+    let mut t = 0;
+    while t < ms && !sh.stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(50));
+        t += 50;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Microphone playback into the virtual cable.
+
+struct MicOut {
+    client: IAudioClient,
+    render: IAudioRenderClient,
+    event: Event,
+    buffer_frames: u32,
+    period_frames: u32,
+}
+
+unsafe fn open_mic_out(id: &str, rate: u32) -> windows::core::Result<MicOut> {
+    let dev = devices::device_by_id(id)?;
+    let fmt = pcm16(1, rate);
+    let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
+    let mut def = 0i64;
+    let mut min = 0i64;
+    let _ = client.GetDevicePeriod(Some(&mut def), Some(&mut min));
+    client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, &fmt, None)?;
+    let event = Event::new()?;
+    client.SetEventHandle(event.0)?;
+    let render: IAudioRenderClient = client.GetService()?;
+    let buffer_frames = client.GetBufferSize()?;
+    let period_frames = ((def.max(10_000) as u64 * rate as u64) / 10_000_000) as u32;
+    client.Start()?;
+    Ok(MicOut { client, render, event, buffer_frames, period_frames: period_frames.max(1) })
+}
+
+pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer) {
+    let _com = ComGuard::new();
+    let _mm = Mmcss::pro_audio();
+    let mut jb: Option<JitterBuffer> = None;
+    let mut scratch = vec![0i16; 48_000];
+
+    while !sh.stop.load(Ordering::Relaxed) {
+        let Some(sink) = devices::find(Role::MicSink) else {
+            sh.status.lock().unwrap().mic_error = Some("VB-CABLE introuvable : installez-le (voir le README)".into());
+            // Keep the queue empty meanwhile.
+            queue.drain(|_| {});
+            sleep_unless_stopped(&sh, 5000);
+            continue;
+        };
+        let rate = sh.mic_rate.load(Ordering::Relaxed).max(8000);
+        let out = match unsafe { open_mic_out(&sink.id, rate) } {
+            Ok(o) => o,
+            Err(e) => {
+                log(&format!("Cannot open mic output: {e}"));
+                sh.status.lock().unwrap().mic_error = Some(format!("Micro virtuel inaccessible : {}", e.message()));
+                sleep_unless_stopped(&sh, 3000);
+                continue;
+            }
+        };
+        log(&format!("Mic playback into '{}' at {rate} Hz, buffer {} frames", sink.name, out.buffer_frames));
+        {
+            let mut st = sh.status.lock().unwrap();
+            st.mic = devices::find(Role::MicSource).map(|e| e.name).unwrap_or_else(|| sink.name.clone());
+            st.mic_error = None;
+        }
+        // Keep about two engine periods queued.
+        let target = (out.period_frames * 2).min(out.buffer_frames);
+        let err: Option<windows::core::Error> = loop {
+            if sh.stop.load(Ordering::Relaxed) {
+                break None;
+            }
+            unsafe {
+                let _ = WaitForMultipleObjects(&[out.event.0], false, 20);
+            }
+            // Incoming microphone packets.
+            let mut reopen = false;
+            queue.drain(|d| {
+                let Ok((_, mut r)) = proto::read_header(&d.data[..d.len]) else { return };
+                let Ok((h, payload)) = proto::read_audio(&mut r) else { return };
+                if h.channels != 1 {
+                    return;
+                }
+                if h.sample_rate != rate {
+                    sh.mic_rate.store(h.sample_rate, Ordering::Relaxed);
+                    reopen = true;
+                    return;
+                }
+                let need_new = jb.as_ref().is_none_or(|j| j.config().frames_per_packet != h.frames as usize || j.config().sample_rate != h.sample_rate);
+                if need_new {
+                    jb = Some(JitterBuffer::new(JitterConfig::new(1, h.frames as usize, h.sample_rate, 2_000)));
+                }
+                let meta = PacketMeta { capture_ts: h.capture_ts, send_offset_us: h.send_offset_us, arrival: d.arrival };
+                jb.as_mut().unwrap().insert(h.seq, meta, payload);
+            });
+            if reopen {
+                jb = None;
+                break None;
+            }
+            let padding = match unsafe { out.client.GetCurrentPadding() } {
+                Ok(p) => p,
+                Err(e) => break Some(e),
+            };
+            if padding >= target {
+                continue;
+            }
+            let n = (target - padding) as usize;
+            let n = n.min(scratch.len());
+            match &mut jb {
+                Some(j) => {
+                    j.read(&mut scratch[..n], n, now_us());
+                }
+                None => scratch[..n].iter_mut().for_each(|s| *s = 0),
+            }
+            unsafe {
+                match out.render.GetBuffer(n as u32) {
+                    Ok(p) => {
+                        std::ptr::copy_nonoverlapping(scratch.as_ptr() as *const u8, p, n * 2);
+                        let _ = out.render.ReleaseBuffer(n as u32, 0);
+                    }
+                    Err(e) => break Some(e),
+                }
+            }
+            if let Ok(mut st) = sh.status.try_lock() {
+                st.mic_fill_us = jb.as_ref().map(|j| (j.fill_frames().max(0) as u64 * 1_000_000 / rate as u64) as u32).unwrap_or(0);
+            }
+        };
+        unsafe {
+            let _ = out.client.Stop();
+        }
+        if let Some(e) = err {
+            log(&format!("Mic output stopped: {e}; reopening"));
+            sleep_unless_stopped(&sh, 500);
+        }
+    }
+}

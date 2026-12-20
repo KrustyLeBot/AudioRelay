@@ -1,0 +1,74 @@
+//! Clock, logging and small Win32 helpers.
+
+use std::io::Write;
+use std::sync::{Mutex, OnceLock};
+use windows::core::HSTRING;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+
+fn qpc_freq() -> u64 {
+    static F: OnceLock<u64> = OnceLock::new();
+    *F.get_or_init(|| {
+        let mut f = 0i64;
+        unsafe {
+            let _ = QueryPerformanceFrequency(&mut f);
+        }
+        f.max(1) as u64
+    })
+}
+
+/// Monotonic clock in µs, on the same base as WASAPI's QPC positions
+/// (`u64QPCPosition / 10`).
+pub fn now_us() -> u64 {
+    let mut c = 0i64;
+    unsafe {
+        let _ = QueryPerformanceCounter(&mut c);
+    }
+    let f = qpc_freq();
+    let c = c as u64;
+    (c / f) * 1_000_000 + (c % f) * 1_000_000 / f
+}
+
+pub fn app_dir() -> std::path::PathBuf {
+    let base = std::env::var_os("APPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let d = base.join("AudioRelay");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+static LOG: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
+
+pub fn init_log() {
+    let path = app_dir().join("audiorelay.log");
+    // Keep the previous run's log, start a fresh one.
+    let _ = std::fs::rename(&path, app_dir().join("audiorelay.old.log"));
+    let f = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(path).ok();
+    let _ = LOG.set(Mutex::new(f));
+}
+
+pub fn log(msg: &str) {
+    let line = format!("[{:>10.3}] {msg}\n", now_us() as f64 / 1e6);
+    if let Some(m) = LOG.get() {
+        if let Ok(mut g) = m.lock() {
+            if let Some(f) = g.as_mut() {
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+    }
+}
+
+pub fn wide(s: &str) -> HSTRING {
+    HSTRING::from(s)
+}
+
+/// Copies `s` into a fixed UTF-16 buffer (truncated, NUL-terminated).
+pub fn fill_wide(dst: &mut [u16], s: &str) {
+    let mut i = 0;
+    for c in s.encode_utf16() {
+        if i + 1 >= dst.len() {
+            break;
+        }
+        dst[i] = c;
+        i += 1;
+    }
+    dst[i] = 0;
+}

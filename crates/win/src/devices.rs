@@ -1,0 +1,210 @@
+//! Finds the VB-Audio virtual cables and gives them AudioRelay names.
+//!
+//! Cable layout (two driver packs from vb-audio.com):
+//!
+//! | VB-Audio endpoint               | AudioRelay role                         |
+//! |---------------------------------|-----------------------------------------|
+//! | CABLE-A Input   (playback)      | "AudioRelay Game"  – default output     |
+//! | CABLE-B Input   (playback)      | "AudioRelay Chat"  – Discord output     |
+//! | CABLE Output    (recording)     | "AudioRelay Mic"   – default microphone |
+//! | CABLE Input     (playback)      | internal: we play the headset mic here  |
+//! | CABLE-A/B Output (recording)    | internal, unused                        |
+//!
+//! Game and Chat are captured with WASAPI loopback on the playback side, which
+//! taps the Windows mixer directly (the cable's own buffer adds nothing).
+//! Endpoint IDs never change, so Windows and Discord keep their defaults.
+
+use crate::util::{log, wide};
+use windows::core::{Interface, PWSTR};
+use windows::Win32::Devices::FunctionDiscovery::{PKEY_Device_DeviceDesc, PKEY_Device_FriendlyName};
+use windows::Win32::Media::Audio::*;
+use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc, PROPVARIANT};
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ, STGM_READWRITE};
+use windows::Win32::System::Variant::VT_LPWSTR;
+use windows::Win32::UI::Shell::SHStrDupW;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Game,
+    Chat,
+    /// Playback endpoint whose recording twin is the virtual microphone.
+    MicSink,
+    /// The recording endpoint applications use as microphone.
+    MicSource,
+    InternalA,
+    InternalB,
+}
+
+impl Role {
+    pub fn new_name(self) -> &'static str {
+        match self {
+            Role::Game => "AudioRelay Game",
+            Role::Chat => "AudioRelay Chat",
+            Role::MicSource => "AudioRelay Mic",
+            Role::MicSink => "AudioRelay interne (micro)",
+            Role::InternalA => "AudioRelay interne (Game)",
+            Role::InternalB => "AudioRelay interne (Chat)",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Endpoint {
+    pub id: String,
+    pub name: String,
+    pub desc: String,
+    pub render: bool,
+}
+
+/// Classifies an endpoint by its description / friendly name, before or
+/// after renaming.
+pub fn classify(e: &Endpoint) -> Option<Role> {
+    let n = format!("{} | {}", e.desc, e.name).to_lowercase();
+    let has = |s: &str| n.contains(&s.to_lowercase());
+    if e.render {
+        if has("AudioRelay Game") || has("CABLE-A Input") {
+            Some(Role::Game)
+        } else if has("AudioRelay Chat") || has("CABLE-B Input") {
+            Some(Role::Chat)
+        } else if has("AudioRelay interne (micro)") || (has("CABLE Input") || has("CABLE In 16")) && has("VB-Audio Virtual Cable") {
+            Some(Role::MicSink)
+        } else {
+            None
+        }
+    } else if has("AudioRelay Mic") || (has("CABLE Output") && has("VB-Audio Virtual Cable")) {
+        Some(Role::MicSource)
+    } else if has("AudioRelay interne (Game)") || has("CABLE-A Output") {
+        Some(Role::InternalA)
+    } else if has("AudioRelay interne (Chat)") || has("CABLE-B Output") {
+        Some(Role::InternalB)
+    } else {
+        None
+    }
+}
+
+pub fn enumerator() -> windows::core::Result<IMMDeviceEnumerator> {
+    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+}
+
+unsafe fn pwstr_to_string(p: PWSTR) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let s = p.to_string().unwrap_or_default();
+    CoTaskMemFree(Some(p.0 as *const _));
+    s
+}
+
+unsafe fn prop_string(store: &windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore, key: &windows::Win32::Foundation::PROPERTYKEY) -> String {
+    match store.GetValue(key) {
+        Ok(mut pv) => {
+            let s = PropVariantToStringAlloc(&pv).map(|p| pwstr_to_string(p)).unwrap_or_default();
+            let _ = PropVariantClear(&mut pv);
+            s
+        }
+        Err(_) => String::new(),
+    }
+}
+
+/// All active endpoints of both directions.
+pub fn list() -> Vec<Endpoint> {
+    let mut out = Vec::new();
+    let Ok(en) = enumerator() else { return out };
+    for (flow, render) in [(eRender, true), (eCapture, false)] {
+        unsafe {
+            let Ok(col) = en.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else { continue };
+            let n = col.GetCount().unwrap_or(0);
+            for i in 0..n {
+                let Ok(dev) = col.Item(i) else { continue };
+                let id = dev.GetId().map(|p| pwstr_to_string(p)).unwrap_or_default();
+                let (name, desc) = match dev.OpenPropertyStore(STGM_READ) {
+                    Ok(st) => (prop_string(&st, &PKEY_Device_FriendlyName), prop_string(&st, &PKEY_Device_DeviceDesc)),
+                    Err(_) => Default::default(),
+                };
+                out.push(Endpoint { id, name, desc, render });
+            }
+        }
+    }
+    out
+}
+
+pub fn find(role: Role) -> Option<Endpoint> {
+    list().into_iter().find(|e| classify(e) == Some(role))
+}
+
+pub fn device_by_id(id: &str) -> windows::core::Result<IMMDevice> {
+    let en = enumerator()?;
+    let w = wide(id);
+    unsafe { en.GetDevice(&w) }
+}
+
+pub struct Missing {
+    pub vbcable: bool,
+    pub vbcable_ab: bool,
+}
+
+/// Which driver packs are missing.
+pub fn missing() -> Missing {
+    let eps = list();
+    let has = |r: Role| eps.iter().any(|e| classify(e) == Some(r));
+    Missing { vbcable: !(has(Role::MicSink) && has(Role::MicSource)), vbcable_ab: !(has(Role::Game) && has(Role::Chat)) }
+}
+
+/// Renames the cable endpoints (needs administrator rights). Returns the
+/// number renamed.
+pub fn rename_all() -> usize {
+    let mut n = 0;
+    for e in list() {
+        let Some(role) = classify(&e) else { continue };
+        if e.desc == role.new_name() {
+            continue;
+        }
+        match rename(&e.id, role.new_name()) {
+            Ok(()) => {
+                n += 1;
+                log(&format!("Renamed '{}' to '{}'", e.name, role.new_name()));
+            }
+            Err(err) => log(&format!("Cannot rename '{}': {err}", e.name)),
+        }
+    }
+    n
+}
+
+fn rename(id: &str, name: &str) -> windows::core::Result<()> {
+    unsafe {
+        let dev = device_by_id(id)?;
+        let store = dev.OpenPropertyStore(STGM_READWRITE)?;
+        let mut pv = PROPVARIANT::default();
+        let s = SHStrDupW(&wide(name))?;
+        (*pv.Anonymous.Anonymous).vt = VT_LPWSTR;
+        (*pv.Anonymous.Anonymous).Anonymous.pwszVal = s;
+        let r = store.SetValue(&PKEY_Device_DeviceDesc, &pv).and_then(|_| store.Commit());
+        let _ = PropVariantClear(&mut pv);
+        r
+    }
+}
+
+#[allow(dead_code)]
+fn _iface_check(d: &IMMDevice) -> windows::core::Result<IAudioClient> {
+    unsafe { d.Activate::<IAudioClient>(CLSCTX_ALL, None) }.and_then(|c| c.cast())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ep(name: &str, desc: &str, render: bool) -> Endpoint {
+        Endpoint { id: String::new(), name: name.into(), desc: desc.into(), render }
+    }
+
+    #[test]
+    fn classifies_vb_cables() {
+        assert_eq!(classify(&ep("CABLE-A Input (VB-Audio Cable A)", "CABLE-A Input", true)), Some(Role::Game));
+        assert_eq!(classify(&ep("CABLE-B Input (VB-Audio Cable B)", "CABLE-B Input", true)), Some(Role::Chat));
+        assert_eq!(classify(&ep("CABLE Input (VB-Audio Virtual Cable)", "CABLE Input", true)), Some(Role::MicSink));
+        assert_eq!(classify(&ep("CABLE Output (VB-Audio Virtual Cable)", "CABLE Output", false)), Some(Role::MicSource));
+        assert_eq!(classify(&ep("AudioRelay Game (VB-Audio Cable A)", "AudioRelay Game", true)), Some(Role::Game));
+        assert_eq!(classify(&ep("AudioRelay Mic (VB-Audio Virtual Cable)", "AudioRelay Mic", false)), Some(Role::MicSource));
+        assert_eq!(classify(&ep("Speakers (Realtek(R) Audio)", "Speakers", true)), None);
+    }
+}
