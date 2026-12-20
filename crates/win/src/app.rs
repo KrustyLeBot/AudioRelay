@@ -177,11 +177,12 @@ pub fn ensure_device_names(app: &App) -> bool {
 }
 
 pub fn main() {
-    crate::util::init_log();
     let args: Vec<String> = std::env::args().collect();
+    let elevated_setup = args.iter().any(|a| a == "--setup-devices");
+    crate::util::init_log(if elevated_setup { "audiorelay-setup" } else { "audiorelay" });
     log(&format!("AudioRelay {} starting, args {:?}", audiorelay_core::version_string(), &args[1..]));
 
-    if args.iter().any(|a| a == "--setup-devices") {
+    if elevated_setup {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
         }
