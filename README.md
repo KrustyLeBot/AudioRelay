@@ -118,6 +118,14 @@ statistics back twice per second; Windows adds its own mixer period
     ChatMix dial then works.
   - Free alternative to A+B: **Hi-Fi Cable** (free) → Game only; Discord then
     plays into Game too (no separate Chat channel, ChatMix has no effect).
+  - **Preferred since build 22: Virtual Audio Cable (VAC)**, paid (trial
+    available). Windows only hands loopback audio over in 10 ms blocks on any
+    cable; VAC's recording side delivers ~1 ms blocks in shared mode (tested on
+    a real PC: ~6 ms from the Windows mixer to AudioRelay, against 45 ms and
+    more through the VB-Cable loopback). VB-Cable's recording side only gave
+    silence there. AudioRelay measures the cable delay against the loopback by
+    cross-correlation and uses whichever path is faster. Layout: 1 VAC line =
+    Game + Chat, mic on VB-CABLE; 3 lines = Game / Chat / Mic.
 
   The cables keep their original names (an earlier version renamed them; it
   confused more than it helped). On first launch AudioRelay sets the Windows
@@ -145,9 +153,10 @@ One exe, no installer.
 - Tooltip: `AudioRelay : 9 ms`. Menu (French): connection state, latency,
   detected headset, *Statistiques…*, *Pause*, *Démarrage automatique*,
   *Mot de passe du récepteur…*, help for the Windows/Discord settings,
-  *Régler Windows automatiquement*,
+  *Reconfigurer (câbles et Windows)*,
   *Rechercher une mise à jour*, log, *Quitter*.
-- The statistics window has *Copier (stats + journal)* and *Mettre à jour*;
+- The statistics window has *Copier (stats + journal)*, *Mettre à jour* and
+  *Reconfigurer*;
   after an update the new version reopens that window where it was.
 - Files: `%APPDATA%\AudioRelay\config.ini` (settings; `server = <ip>` forces an
   address if discovery is blocked) and `audiorelay.log`.
@@ -316,16 +325,21 @@ scripts/      end-to-end latency test, APK build
 
 # Tutorial: from a blank Raspberry Pi to sound in the headset
 
-Follow the parts in order. Plan about one hour, most of it waiting for the
-Raspberry Pi 1 (it is slow on first boot).
+Follow the parts in order. Plan about 30 minutes on a Zero 2 W (an hour on a
+Pi 1, which is slow on first boot).
 
 ## What you need
 
-- The Raspberry Pi 1 Model B+ and its micro-USB power supply (5 V, 2 A is plenty).
+- The Raspberry Pi and its power supply (5 V, 2.5 A for a Zero 2 W; 2 A is
+  plenty for a Pi 1 B+). This tutorial covers the **Raspberry Pi Zero 2 W**
+  (built-in Wi-Fi) and the **Raspberry Pi 1 B+** (USB Wi-Fi key); steps that
+  differ say so.
 - A microSD card (the 8 GB one is fine) and a way to plug it into the PC
   (SD adapter or USB card reader).
-- The USB Wi-Fi key, plugged **directly** into the Pi.
+- Pi 1 B+ only: the USB Wi-Fi key, plugged **directly** into the Pi.
 - The headset's USB dongle, on its 1 m extension cable, plugged into the Pi.
+  On a Zero 2 W: through a micro-USB OTG adapter in the port marked **USB**
+  (the one next to the HDMI), not **PWR IN**.
 - An Ethernet cable is handy for the first boot if the Wi-Fi key turns out not
   to work out of the box (optional).
 - A Windows PC on the same home network.
@@ -335,10 +349,12 @@ Raspberry Pi 1 (it is slow on first boot).
 1. Download **Raspberry Pi Imager** from <https://www.raspberrypi.com/software/>
    ("Download for Windows"), install it and launch it.
 2. Insert the microSD card into the PC.
-3. **Device**: choose **Raspberry Pi 1** (the B+ is a Pi 1), then **Next**.
-4. **OS**: choose **Raspberry Pi OS (other)** → **Raspberry Pi OS Lite (32-bit)**
-   (no desktop: lighter, and no PulseAudio/PipeWire). The 64-bit version does
-   not run on a Pi 1. Then **Next**.
+3. **Device**: choose **Raspberry Pi Zero 2 W** (or **Raspberry Pi 1** for the
+   B+), then **Next**.
+4. **OS**: choose **Raspberry Pi OS (other)** → **Raspberry Pi OS Lite
+   (64-bit)** on a Zero 2 W, **Raspberry Pi OS Lite (32-bit)** on a Pi 1 (the
+   64-bit version does not run there). Lite = no desktop: lighter, and no
+   PulseAudio/PipeWire. Then **Next**.
 5. **Storage**: select the microSD card (double-check the size, it will be
    erased), then **Next**.
 6. **Customisation** — fill every tab, it saves you plugging a screen:
@@ -348,7 +364,8 @@ Raspberry Pi 1 (it is slow on first boot).
    - **User**: a user name and a password, for example `user` and a password
      of your choice. You will use them for SSH.
    - **Wi-Fi**: **secure network**, your network name (SSID) and its password.
-     This also applies to the USB Wi-Fi key: it becomes `wlan0`.
+     (Built-in Wi-Fi on the Zero 2 W; on a Pi 1 it applies to the USB key.
+     Either way it is `wlan0`.)
    - **Remote access**: turn on **Enable SSH**. Choose **Use password
      authentication** (simplest) or **Use public key authentication** if you
      already have an SSH key on Windows (`C:\Users\<you>\.ssh\id_ed25519.pub`).
@@ -359,9 +376,10 @@ Raspberry Pi 1 (it is slow on first boot).
 
 ## Part 2 — First boot
 
-1. Put the microSD card in the Pi. Plug in the USB Wi-Fi key and the headset
-   dongle (on its extension). Plug the power supply last.
-2. Wait **5 minutes**. The first boot of a Pi 1 is long: it expands the file
+1. Put the microSD card in the Pi. Plug in the headset dongle (on its
+   extension; OTG adapter on a Zero 2 W) and, on a Pi 1, the USB Wi-Fi key.
+   Plug the power supply last.
+2. Wait **3 minutes** (**5** on a Pi 1). The first boot is long: it expands the file
    system, applies your settings and connects to Wi-Fi (the green LED blinks
    while it works).
 3. On Windows, open **Terminal** (or PowerShell) and connect:
@@ -379,8 +397,8 @@ Raspberry Pi 1 (it is slow on first boot).
      Ethernet cable between the Pi and the router, connect with SSH again
      (same command), and see "Wi-Fi key troubleshooting" below.
 
-4. Optional but recommended, update the system (on a Pi 1 this can take
-   20–40 minutes; you can also do it another day):
+4. Optional but recommended, update the system (10 minutes on a Zero 2 W,
+   20–40 on a Pi 1; you can also do it another day):
    ```
    sudo apt update && sudo apt full-upgrade -y && sudo reboot
    ```
@@ -420,12 +438,14 @@ AudioRelay works the same on Wi-Fi or Ethernet, nothing to configure.
 Still in the SSH session:
 
 ```
-curl -L -o audiorelay https://github.com/KrustyLeBot/AudioRelay/releases/latest/download/audiorelay-armv6
+curl -L -o audiorelay https://github.com/KrustyLeBot/AudioRelay/releases/latest/download/audiorelay-aarch64
 chmod +x audiorelay
 sudo ./audiorelay install
 ```
 
-(On a 64-bit Raspberry Pi OS — Pi 3/4/5 — download `audiorelay-aarch64` instead.)
+That is the 64-bit build (Zero 2 W, Pi 3/4/5 with the 64-bit OS). On a Pi 1
+(32-bit OS) download `audiorelay-armv6` instead; `uname -m` says which you
+have (`aarch64` or `armv6l`).
 
 `install` asks you to **choose the AudioRelay password** (typed twice). You
 will type it once on each PC. Then it sets everything up and starts the
@@ -444,31 +464,30 @@ it is plugged in, and announces itself on the network. You can close SSH
 
 ## Part 4 — Windows (do it on each PC)
 
-### 4.1 Install the VB-Audio virtual cables
+### 4.1 Install the virtual cables
 
-Open <https://vb-audio.com/Cable/>.
+AudioRelay needs one or two virtual cable drivers. You only install them;
+AudioRelay finds them and sets Windows by itself.
 
-1. **VB-CABLE** (free, used for the microphone): download the **VB-CABLE
-   Driver Pack** for Windows (zip). Extract it (right-click → *Extract all*),
-   then right-click **VBCABLE_Setup_x64.exe** → **Run as administrator** →
-   **Install Driver** → OK.
-2. **Game and Chat**, choose one:
-   - **VB-CABLE A+B** (recommended: separate Game and Chat, the headset's
-     ChatMix dial works). It is donationware: on the same page, *VB-CABLE A+B*
-     → purchase, choose your contribution in the VB-Audio shop, then download
-     it from the link you receive. Extract the zip(s), right-click the setup
-     (the x64 one if there are several) → **Run as administrator** →
-     **Install Driver**.
-   - or **Hi-Fi Cable** (free, same page, *Hi-Fi Cable & ASIO Bridge*): Game
-     only; Discord will play through Game (ChatMix has no effect). Install it
-     the same way.
-3. **Restart the PC.**
+1. **Virtual Audio Cable (VAC)** — the fast one (the sound reaches
+   AudioRelay in ~1 ms blocks instead of 10 ms). Download it from
+   <https://vac.muzychenko.net/en/download.htm>, run the setup **as
+   administrator**, restart the PC.
+   - The **trial** works fully but a voice says "trial" every few seconds
+     after 30 minutes; the paid licence removes it. To switch later:
+     uninstall the trial, install the full version, restart, then
+     AudioRelay → **Reconfigurer** (it also re-detects by itself).
+   - **1 line** (default): Game and Discord share it (the headset's ChatMix
+     dial has no effect). **3 lines** (VAC Control Panel → *Cables* = 3 →
+     *Set*): Game, Chat and microphone each get their own.
+2. **VB-CABLE** (free, only needed with 1 or 2 VAC lines: it carries the
+   microphone): <https://vb-audio.com/Cable/> → *VB-CABLE Driver Pack* →
+   extract → right-click **VBCABLE_Setup_x64.exe** → **Run as
+   administrator** → **Install Driver** → restart. Leave its *Latency* at
+   the default.
 
-Nothing from VB-Audio needs to run afterwards: these are only drivers.
-
-Optional (saves a resampling step): Control Panel → **Sound** (`mmsys.cpl`),
-for each `CABLE…` device in the *Playback* and *Recording* tabs → Properties →
-Advanced → **2 channels, 16 bit, 48000 Hz**.
+Without VAC, AudioRelay still works with the VB-Audio cables (VB-CABLE A+B
+or Hi-Fi Cable for Game/Chat), with ~10 ms more latency.
 
 ### 4.2 Install AudioRelay
 
@@ -486,22 +505,26 @@ Advanced → **2 channels, 16 bit, 48000 Hz**.
 6. The icon near the clock turns **green**; hover it to see the latency
    (`AudioRelay : 9 ms`).
 
-### 4.3 Choose the devices once
+### 4.3 Devices
 
-At its first start AudioRelay sets the **Windows** part by itself and shows
-this table. You only do **Discord** (User Settings → Voice & Video):
+Nothing to choose in Windows: AudioRelay sets the default output, the
+communication output and the inputs, and puts them back if Windows or an
+installer changes them. The **Reconfigurer** button (statistics window or
+tray menu) redoes everything and shows the short table, for example with
+one VAC line:
 
 | Where | Pick |
 |---|---|
-| Windows output | **CABLE-A Input** |
-| Windows input | **CABLE Output** |
-| Discord output | **CABLE-B Input** |
-| Discord microphone | **CABLE Output** |
+| Windows output | **Line 1** (set by AudioRelay) |
+| Windows input | **CABLE Output** (set by AudioRelay) |
+| Discord output | **Default** |
+| Discord microphone | **Default** |
 
-With Hi-Fi Cable instead of A+B: **Hi-Fi Cable Input** for both outputs.
-Ignore the *In 16ch* devices. Tray menu → *Régler Windows automatiquement*
-does the Windows part again, *Aide : réglages Windows et Discord* shows the
-table again. These devices always exist, receiver on or off: set once, done.
+With 3 VAC lines, Discord output is **Line 2** (the table says so).
+
+The Windows volume (keyboard wheel, mixer) changes the Game sound in the
+headset; Chat keeps Discord's own volume and the headset's ChatMix. The
+receiver (Pi or phone) keeps its own volume at 100 %.
 
 ### 4.4 Check
 
@@ -566,7 +589,7 @@ only applies its low-latency Wi-Fi mode while the screen is on. New versions:
 | Icon stays orange "Recherche du récepteur (Pi ou Android)…" | Is the Pi on (`ssh user@audiorelay.local`, `audiorelay status`)? Some routers block discovery between Wi-Fi and Ethernet: add `server = <Pi IP address>` to `%APPDATA%\AudioRelay\config.ini` and restart AudioRelay |
 | "Mot de passe refusé" | Menu → *Mot de passe du récepteur…*; on the Pi `sudo audiorelay password` sets a new one |
 | "Mettez à jour AudioRelay sur le récepteur / sur ce PC" | Pi: `sudo audiorelay update`. PC: menu → *Rechercher une mise à jour* (or download the exe again) |
-| No sound, icon green | Windows output must be *CABLE-A Input* (tray menu → *Régler Windows automatiquement*); `audiorelay status` must show the headset |
+| No sound, icon green | *Reconfigurer* (statistics window); `audiorelay status` must show the headset; with VB-Cable, leave its *Latency* at the default (3x256 gives silence) |
 | Crackles | Check "Coupures sortie" and lost packets in the statistics; move the Wi-Fi key, try Ethernet, or set `alsa_periods = 3` / `jitter_min_us = 2000` |
 | Headset not detected | `audiorelay devices`; unplug/replug the dongle (hotplug is supported); see the profiles section |
 | Logs | Pi: `journalctl -u audiorelay -f`. PC: menu → *Ouvrir le journal* |

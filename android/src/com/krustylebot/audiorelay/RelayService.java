@@ -239,6 +239,23 @@ public class RelayService extends Service {
         lastDevices = key;
         Native.log("Périphériques : sortie " + c.outName + ", micro " + (c.inId > 0 ? c.inName : "aucun"));
         Native.setDevices(c.outId, c.inId, c.outName, c.inName);
+        maxVolume();
+    }
+
+    /** The PC applies the Windows volume: media volume stays at maximum here. */
+    private void maxVolume() {
+        if (audio == null) {
+            return;
+        }
+        try {
+            int max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            if (audio.getStreamVolume(AudioManager.STREAM_MUSIC) != max) {
+                audio.setStreamVolume(AudioManager.STREAM_MUSIC, max, 0);
+                Native.log("Volume média mis à 100 %");
+            }
+        } catch (RuntimeException e) {
+            Native.log("Volume média : " + e.getMessage());
+        }
     }
 
     private void registerNsd(String name) {

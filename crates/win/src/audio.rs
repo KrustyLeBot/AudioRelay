@@ -1,6 +1,6 @@
 //! WASAPI capture of Game/Chat (loopback) and microphone playback.
 
-use crate::devices::{self, Role};
+use crate::devices;
 use crate::util::{log, now_us, wide};
 use audiorelay_core::client::Link;
 use audiorelay_core::jitter::{JitterBuffer, JitterConfig, PacketMeta};
@@ -45,6 +45,8 @@ pub struct AudioStatus {
     pub local_error: Option<String>,
     /// Which capture path is used for Game/Chat, for the stats.
     pub capture_path: String,
+    /// Which virtual cables are used ("Virtual Audio Cable, 3 lignes").
+    pub cables: String,
 }
 
 pub struct Shared {
@@ -65,6 +67,9 @@ pub struct Shared {
     /// Run the Game/Chat cables at the smallest engine period
     /// (`low_latency_cables`, on by default; see open_keepalive).
     pub low_latency_cables: AtomicBool,
+    /// Bumped when the devices change or on « Reconfigurer »: the audio
+    /// threads pick their endpoints again.
+    pub device_gen: AtomicU32,
 }
 
 pub(crate) struct ComGuard;
@@ -335,6 +340,62 @@ impl Ring {
     }
 }
 
+/// The Windows volume and mute of a cable endpoint, applied by AudioRelay:
+/// virtual cables ignore it (no hardware volume), so the volume keys would
+/// otherwise do nothing in the headset.
+struct Volume {
+    ep: Option<windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume>,
+    /// Gain applied now and the one to reach (ramped per packet).
+    gain: f32,
+    target: f32,
+    last_poll: u64,
+}
+
+impl Volume {
+    fn open(id: &str) -> Volume {
+        let ep = devices::device_by_id(id).ok().and_then(|d| unsafe { d.Activate(CLSCTX_ALL, None) }.ok());
+        let mut v = Volume { ep, gain: 1.0, target: 1.0, last_poll: 0 };
+        v.poll(u64::MAX);
+        v.gain = v.target;
+        v
+    }
+
+    /// Reads the volume at most every 50 ms.
+    fn poll(&mut self, now: u64) {
+        if now != u64::MAX && now.saturating_sub(self.last_poll) < 50_000 {
+            return;
+        }
+        self.last_poll = if now == u64::MAX { 0 } else { now };
+        let Some(ep) = &self.ep else { return };
+        unsafe {
+            let muted = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+            // The dB level follows the slider like Windows does on real cards.
+            let db = ep.GetMasterVolumeLevel().unwrap_or(0.0);
+            self.target = if muted { 0.0 } else { 10f32.powf(db / 20.0).clamp(0.0, 1.0) };
+        }
+    }
+
+    /// Returns (previous gain, new gain) for the next packet.
+    fn next(&mut self, now: u64) -> (f32, f32) {
+        self.poll(now);
+        let r = (self.gain, self.target);
+        self.gain = self.target;
+        r
+    }
+}
+
+/// Scales one channel of interleaved samples, ramping `from` → `to` (no clicks).
+fn ramp(samples: &mut [i16], stride: usize, offset: usize, frames: usize, (from, to): (f32, f32)) {
+    if from == 1.0 && to == 1.0 {
+        return;
+    }
+    let step = (to - from) / frames.max(1) as f32;
+    for f in 0..frames {
+        let i = f * stride + offset;
+        samples[i] = (samples[i] as f32 * (from + step * (f + 1) as f32)) as i16;
+    }
+}
+
 /// Last half second of Game (mono), for the delay measurement.
 struct History {
     data: VecDeque<f32>,
@@ -398,9 +459,33 @@ impl LagJob {
     }
 }
 
-/// Exclusive, small-period capture on a cable's recording side.
-unsafe fn open_cable(id: &str) -> Option<Loopback> {
+/// Small-period capture on a cable's recording side: VAC allows a shared
+/// stream at the engine's minimum period; VB-Cable only in exclusive mode.
+unsafe fn open_cable(id: &str, vac: bool) -> Option<Loopback> {
     let dev = devices::device_by_id(id).ok()?;
+    if vac {
+        use windows::core::Interface;
+        let c3: IAudioClient3 = dev.Activate(CLSCTX_ALL, None).ok()?;
+        let mix = c3.GetMixFormat().ok()?;
+        let f = describe(mix);
+        let (mut def, mut fund, mut min, mut max) = (0u32, 0u32, 0u32, 0u32);
+        let ok = f.rate == RATE
+            && c3.GetSharedModeEnginePeriod(mix, &mut def, &mut fund, &mut min, &mut max).is_ok()
+            && min > 0
+            && c3.InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, min, mix, None).is_ok();
+        CoTaskMemFree(Some(mix as *const _));
+        if !ok {
+            log(&format!("VAC recording side: low-latency stream refused (format {f:?}, periods default {def} min {min})"));
+            return None;
+        }
+        let client: IAudioClient = c3.cast().ok()?;
+        let event = Event::new().ok()?;
+        client.SetEventHandle(event.0).ok()?;
+        let capture: IAudioCaptureClient = client.GetService().ok()?;
+        client.Start().ok()?;
+        log(&format!("VAC recording side: {min} frames per block (default {def}) ({f:?})"));
+        return Some(Loopback { client, capture, event, fmt: f, _keepalive: None, engine_period_us: 0, low_latency: true });
+    }
     let formats = [pcm16(2, RATE), crate::local::pcm(2, 24), crate::local::pcm(2, 32)];
     let (client, fmt, frames) = crate::local::open_exclusive(&dev, &formats, "cable capture")?;
     let capture: IAudioCaptureClient = client.GetService().ok()?;
@@ -464,13 +549,15 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
     let mut sent: u64 = 0;
 
     while !sh.stop.load(Ordering::Relaxed) {
-        let Some(game) = devices::find_game() else {
-            set_capture_error(&sh, Some("Aucun câble pour Game : installez VB-CABLE A+B ou Hi-Fi Cable (voir le README)".into()));
+        let gen = sh.device_gen.load(Ordering::Relaxed);
+        let Some(lay) = devices::layout() else {
+            set_capture_error(&sh, Some("Aucun câble virtuel : installez Virtual Audio Cable (voir le README)".into()));
             sleep_unless_stopped(&sh, 5000);
             continue;
         };
+        let game = lay.game.clone();
         // Chat is optional: without its own cable it is mixed into Game.
-        let chat = devices::find(Role::Chat);
+        let chat = lay.chat.clone();
         let low = sh.low_latency_cables.load(Ordering::Relaxed);
         let opened = unsafe {
             open_loopback(&game.id, low).and_then(|g| match &chat {
@@ -500,28 +587,22 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
             st.engine_period_us = g.engine_period_us;
             st.low_latency = g.low_latency;
             st.capture_error = None;
+            st.cables = lay.describe();
         }
         // Capture latency reported to the Pi: one engine period of mixing
         // before the loopback tap.
         sh.link.capture_us.store(g.engine_period_us, Ordering::Relaxed);
 
-        // Second path: the cables' recording side (CABLE-A/B Output), in
-        // exclusive mode at the driver's smallest period. Its blocks are
-        // small, but VB-Cable buffers the sound for a while: that delay is
-        // measured against the loopback (same sound) and the faster path wins.
-        let twin = |role: Option<Role>| match role {
-            Some(Role::Game) => devices::find(Role::InternalA),
-            Some(Role::GameAlt) => devices::find(Role::InternalAlt),
-            Some(Role::Chat) => devices::find(Role::InternalB),
-            _ => None,
-        };
-        let cable_g = if sh.cable_capture.load(Ordering::Relaxed) {
-            twin(devices::classify(&game)).and_then(|e| unsafe { open_cable(&e.id) })
-        } else {
-            None
-        };
-        let cable_c = match (&chat, &cable_g) {
-            (Some(ch), Some(_)) => twin(devices::classify(ch)).and_then(|e| unsafe { open_cable(&e.id) }),
+        // Second path: the cables' recording side, with small blocks
+        // (VAC: shared stream at the minimum period; VB-Cable: exclusive,
+        // only with cable_capture = 1). The cable delays the sound a little:
+        // that delay is measured against the loopback (same sound) and the
+        // faster path wins.
+        let vac = lay.kind == devices::CableKind::Vac;
+        let use_rec = vac || sh.cable_capture.load(Ordering::Relaxed);
+        let cable_g = if use_rec { lay.game_rec.as_ref().and_then(|e| unsafe { open_cable(&e.id, vac) }) } else { None };
+        let cable_c = match (&lay.chat_rec, &cable_g) {
+            (Some(ch), Some(_)) => unsafe { open_cable(&ch.id, vac) },
             _ => None,
         };
         // Both cables, or none.
@@ -530,10 +611,11 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
             (Some(g2), _, false) => (Some(g2), None),
             _ => (None, None),
         };
-        if cable_g.is_none() && sh.cable_capture.load(Ordering::Relaxed) {
+        if cable_g.is_none() && use_rec {
             log("Cable recording side: no low-latency stream; loopback only");
         }
 
+        let mut vol_g = Volume::open(&game.id);
         let mut lb_game = Ring::new(2);
         let mut lb_chat = Ring::new(1);
         let mut cb_game = Ring::new(2);
@@ -565,7 +647,7 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
         let mut vb_delay: Option<i64> = None;
         let mut use_cable = false;
         let err = loop {
-            if sh.stop.load(Ordering::Relaxed) {
+            if sh.stop.load(Ordering::Relaxed) || sh.device_gen.load(Ordering::Relaxed) != gen {
                 break None;
             }
             // The loopback event only fires once per client period (10 ms):
@@ -657,9 +739,9 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
             if let Ok(mut st) = sh.status.try_lock() {
                 st.capture_chunk_us = if use_cable { cb_chunk_us } else { lb_chunk_us } as u32;
                 st.capture_path = match (use_cable, vb_delay, cable_g.is_some()) {
-                    (true, Some(d), _) => format!("câble direct (délai VB-Cable {:.1} ms)", d as f64 / 1000.0),
-                    (false, Some(d), _) => format!("loopback (le câble direct ferait {:.1} ms de délai, plus lent)", d as f64 / 1000.0),
-                    (false, None, true) => "loopback (mesure du câble direct en attente de son)".into(),
+                    (true, Some(d), _) => format!("côté enregistrement du câble (délai du câble {:.1} ms)", d as f64 / 1000.0),
+                    (false, Some(d), _) => format!("loopback (côté enregistrement : {:.1} ms de délai, plus lent)", d as f64 / 1000.0),
+                    (false, None, true) => "loopback (mesure du côté enregistrement : en attente de son)".into(),
                     _ => "loopback".into(),
                 };
             }
@@ -695,6 +777,12 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
                     pkt[3 * f + 1] = game_ring.data[2 * f + 1];
                     pkt[3 * f + 2] = if f < chat_avail { chat_ring.data[f] } else { 0 };
                 }
+                let now = now_us();
+                let g = vol_g.next(now);
+                // Windows volume on Game only: Chat keeps Discord's own
+                // volume (and the headset's ChatMix dial).
+                ramp(&mut pkt[..fpp * 3], 3, 0, fpp, g);
+                ramp(&mut pkt[..fpp * 3], 3, 1, fpp, g);
                 game_ring.drop_front(fpp);
                 chat_ring.drop_front(chat_avail);
                 let now = now_us();
@@ -814,9 +902,9 @@ unsafe fn capture_keepalive(id: &str) -> Option<IAudioClient> {
     c3.cast().ok()
 }
 
-unsafe fn open_mic_out(id: &str, rate: u32) -> windows::core::Result<MicOut> {
+unsafe fn open_mic_out(id: &str, source: Option<&devices::Endpoint>, rate: u32) -> windows::core::Result<MicOut> {
     let dev = devices::device_by_id(id)?;
-    let cap_keep = devices::find(Role::MicSource).and_then(|e| capture_keepalive(&e.id));
+    let cap_keep = source.and_then(|e| capture_keepalive(&e.id));
     // Low latency first: IAudioClient3 at the minimum period, in the mix format.
     if let Ok(c3) = dev.Activate::<IAudioClient3>(CLSCTX_ALL, None) {
         if let Ok(mix) = c3.GetMixFormat() {
@@ -866,8 +954,11 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer, mut local: spsc::C
     let mut scratch = vec![0i16; 48_000];
 
     while !sh.stop.load(Ordering::Relaxed) {
-        let Some(sink) = devices::find(Role::MicSink) else {
-            sh.status.lock().unwrap().mic_error = Some("VB-CABLE introuvable : installez-le (voir le README)".into());
+        let gen = sh.device_gen.load(Ordering::Relaxed);
+        let lay = devices::layout();
+        let source = lay.as_ref().and_then(|l| l.mic_source.clone());
+        let Some(sink) = lay.and_then(|l| l.mic_sink) else {
+            sh.status.lock().unwrap().mic_error = Some("Pas de micro virtuel : VB-CABLE ou une 3e ligne Virtual Audio Cable (voir le README)".into());
             // Keep the queue empty meanwhile.
             queue.drain(|_| {});
             local.drain(|_| {});
@@ -875,7 +966,7 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer, mut local: spsc::C
             continue;
         };
         let rate = sh.mic_rate.load(Ordering::Relaxed).max(8000);
-        let out = match unsafe { open_mic_out(&sink.id, rate) } {
+        let out = match unsafe { open_mic_out(&sink.id, source.as_ref(), rate) } {
             Ok(o) => o,
             Err(e) => {
                 log(&format!("Cannot open mic output: {e}"));
@@ -887,7 +978,7 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer, mut local: spsc::C
         log(&format!("Mic playback into '{}' at {rate} Hz, buffer {} frames", sink.name, out.buffer_frames));
         {
             let mut st = sh.status.lock().unwrap();
-            st.mic = devices::find(Role::MicSource).map(|e| e.name).unwrap_or_else(|| sink.name.clone());
+            st.mic = source.as_ref().map(|e| e.name.clone()).unwrap_or_else(|| sink.name.clone());
             st.mic_error = None;
         }
         // Keep about two engine periods queued.
@@ -895,7 +986,7 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer, mut local: spsc::C
         let (mut mic_lat_sum, mut mic_lat_n) = (0i64, 0i64);
         let mut was_local = sh.local_active.load(Ordering::Relaxed);
         let err: Option<windows::core::Error> = loop {
-            if sh.stop.load(Ordering::Relaxed) {
+            if sh.stop.load(Ordering::Relaxed) || sh.device_gen.load(Ordering::Relaxed) != gen {
                 break None;
             }
             unsafe {

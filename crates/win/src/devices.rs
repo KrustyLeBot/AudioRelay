@@ -164,14 +164,125 @@ pub fn list() -> Vec<Endpoint> {
     out
 }
 
+/// Virtual Audio Cable line number ("Line 2 (Virtual Audio Cable)" → 2).
+pub fn vac_line(e: &Endpoint) -> Option<u32> {
+    let iface = e.name.rfind('(').map(|i| e.name[i + 1..].trim_end_matches(')').trim().to_lowercase()).unwrap_or_default();
+    if !iface.contains("virtual audio cable") {
+        return None;
+    }
+    let src = if e.desc.is_empty() { e.name.as_str() } else { e.desc.as_str() };
+    let digits: String = src.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok().or(Some(1))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CableKind {
+    /// Virtual Audio Cable (EuMus): small blocks on the recording side.
+    Vac,
+    /// VB-Audio cables.
+    Vb,
+}
+
+/// Which endpoints AudioRelay uses, picked from what is installed.
+#[derive(Debug, Clone)]
+pub struct Layout {
+    pub kind: CableKind,
+    /// Number of VAC lines (0 with VB-Audio).
+    pub vac_lines: usize,
+    /// Where games play (Windows default output).
+    pub game: Endpoint,
+    /// Recording side of the Game cable (faster capture with VAC).
+    pub game_rec: Option<Endpoint>,
+    /// Where Discord plays; `None` = mixed into Game.
+    pub chat: Option<Endpoint>,
+    pub chat_rec: Option<Endpoint>,
+    /// AudioRelay plays the headset mic here...
+    pub mic_sink: Option<Endpoint>,
+    /// ...and apps record it here (Windows default input).
+    pub mic_source: Option<Endpoint>,
+}
+
+/// Picks the layout:
+/// - VAC with 3+ lines: Line 1 Game, Line 2 Chat, Line 3 microphone.
+/// - VAC with 2 lines: Line 1 Game, Line 2 Chat, microphone on VB-CABLE
+///   (or, without it, Chat mixed into Game and Line 2 for the microphone).
+/// - VAC with 1 line: Game and Chat on Line 1, microphone on VB-CABLE.
+/// - No VAC: VB-CABLE A (or Hi-Fi Cable) Game, B Chat, VB-CABLE microphone.
+pub fn layout_from(eps: &[Endpoint]) -> Option<Layout> {
+    let find = |r: Role| eps.iter().find(|e| classify(e) == Some(r)).cloned();
+    let vb_mic = (find(Role::MicSink), find(Role::MicSource));
+    let line = |n: u32, render: bool| eps.iter().find(|e| e.render == render && vac_line(e) == Some(n)).cloned();
+    let mut lines: Vec<u32> = eps.iter().filter(|e| e.render).filter_map(vac_line).collect();
+    lines.sort_unstable();
+    lines.dedup();
+    if let Some(&first) = lines.first() {
+        let l = |i: usize| lines.get(i).copied();
+        let game = line(first, true)?;
+        let (chat_n, mic_n) = match (lines.len(), vb_mic.0.is_some() && vb_mic.1.is_some()) {
+            (n, _) if n >= 3 => (l(1), l(2)),
+            (2, true) => (l(1), None),
+            (2, false) => (None, l(1)),
+            _ => (None, None),
+        };
+        let (mic_sink, mic_source) = match mic_n {
+            Some(n) => (line(n, true), line(n, false)),
+            None => vb_mic,
+        };
+        return Some(Layout {
+            kind: CableKind::Vac,
+            vac_lines: lines.len(),
+            game_rec: line(first, false),
+            chat: chat_n.and_then(|n| line(n, true)),
+            chat_rec: chat_n.and_then(|n| line(n, false)),
+            game,
+            mic_sink,
+            mic_source,
+        });
+    }
+    let (game, game_rec) = match find(Role::Game) {
+        Some(g) => (g, find(Role::InternalA)),
+        None => (find(Role::GameAlt)?, find(Role::InternalAlt)),
+    };
+    let chat = find(Role::Chat);
+    Some(Layout {
+        kind: CableKind::Vb,
+        vac_lines: 0,
+        game,
+        game_rec,
+        chat_rec: chat.as_ref().and_then(|_| find(Role::InternalB)),
+        chat,
+        mic_sink: vb_mic.0,
+        mic_source: vb_mic.1,
+    })
+}
+
+pub fn layout() -> Option<Layout> {
+    layout_from(&list())
+}
+
+impl Layout {
+    /// One line for the statistics window.
+    pub fn describe(&self) -> String {
+        match self.kind {
+            CableKind::Vac => format!(
+                "Virtual Audio Cable, {} ligne(s){}{}",
+                self.vac_lines,
+                if self.chat.is_none() { ", Chat mélangé dans Game" } else { "" },
+                match &self.mic_source {
+                    Some(m) if vac_line(m).is_none() => ", micro sur VB-CABLE",
+                    Some(_) => "",
+                    None => ", pas de micro virtuel",
+                }
+            ),
+            CableKind::Vb => format!("VB-Audio{}", if self.chat.is_none() { ", Chat mélangé dans Game" } else { "" }),
+        }
+    }
+}
+
 pub fn find(role: Role) -> Option<Endpoint> {
     list().into_iter().find(|e| classify(e) == Some(role))
 }
 
-/// Game endpoint: VB-CABLE A, else the free Hi-Fi Cable.
-pub fn find_game() -> Option<Endpoint> {
-    find(Role::Game).or_else(|| find(Role::GameAlt))
-}
 
 /// A headset plugged straight into this PC (passthrough / local mode).
 #[derive(Debug, Clone)]
@@ -215,19 +326,17 @@ pub fn device_by_id(id: &str) -> windows::core::Result<IMMDevice> {
 }
 
 pub struct Missing {
-    /// VB-CABLE (microphone) is missing.
+    /// No virtual microphone (VB-CABLE, or a third VAC line).
     pub vbcable: bool,
-    /// Neither VB-CABLE A+B nor Hi-Fi Cable (Game) is present.
+    /// No cable for Game at all.
     pub game: bool,
 }
 
-/// Which driver packs are missing.
+/// What is missing for a working setup.
 pub fn missing() -> Missing {
-    let eps = list();
-    let has = |r: Role| eps.iter().any(|e| classify(e) == Some(r));
-    Missing {
-        vbcable: !(has(Role::MicSink) && has(Role::MicSource)),
-        game: !(has(Role::Game) || has(Role::GameAlt)),
+    match layout() {
+        Some(l) => Missing { vbcable: l.mic_sink.is_none() || l.mic_source.is_none(), game: false },
+        None => Missing { vbcable: find(Role::MicSink).is_none() || find(Role::MicSource).is_none(), game: true },
     }
 }
 
@@ -244,15 +353,25 @@ pub struct Plan {
 }
 
 pub fn plan() -> Plan {
-    let game = find_game();
-    let chat = find(Role::Chat).or_else(|| game.clone());
-    Plan { windows_out: game, windows_in: find(Role::MicSource), discord_out: chat }
+    match layout() {
+        Some(l) => Plan { discord_out: l.chat.clone().or_else(|| Some(l.game.clone())), windows_out: Some(l.game), windows_in: l.mic_source },
+        None => Plan { windows_out: None, windows_in: find(Role::MicSource), discord_out: None },
+    }
 }
 
 /// The 4-line table shown to the user.
 pub fn setup_table() -> String {
     let p = plan();
     let n = |e: &Option<Endpoint>| e.as_ref().map(short).unwrap_or_else(|| "(pilote manquant)".into());
+    // Same device for every role: Discord can stay on « Par défaut ».
+    let same = p.discord_out.as_ref().map(|e| &e.id) == p.windows_out.as_ref().map(|e| &e.id);
+    if same {
+        return format!(
+            "Windows sortie  →  {}\nWindows entrée  →  {}\nDiscord sortie  →  Par défaut\nDiscord micro  →  Par défaut",
+            n(&p.windows_out),
+            n(&p.windows_in)
+        );
+    }
     format!(
         "Windows sortie  →  {}\nWindows entrée  →  {}\nDiscord sortie  →  {}\nDiscord micro  →  {}",
         n(&p.windows_out),
@@ -429,6 +548,52 @@ mod tests {
         assert_eq!(classify(&ep("CABLE In 16ch (VB-Audio Virtual Cable)", "CABLE In 16ch", true)), None);
         assert_eq!(classify(&ep("CABLE-A In 16ch (VB-Audio Virtual Cable A)", "CABLE-A In 16ch", true)), None);
         assert_eq!(classify(&ep("CABLE-B In 16ch (VB-Audio Virtual Cable B)", "CABLE-B In 16ch", true)), None);
+    }
+
+    fn ids(mut v: Vec<Endpoint>) -> Vec<Endpoint> {
+        for (i, e) in v.iter_mut().enumerate() {
+            e.id = i.to_string();
+        }
+        v
+    }
+
+    #[test]
+    fn picks_vac_layout() {
+        let vb = vec![
+            ep("CABLE Input (VB-Audio Virtual Cable)", "CABLE Input", true),
+            ep("CABLE Output (VB-Audio Virtual Cable)", "CABLE Output", false),
+        ];
+        let vac = |n: u32| vec![ep(&format!("Line {n} (Virtual Audio Cable)"), &format!("Line {n}"), true), ep(&format!("Line {n} (Virtual Audio Cable)"), &format!("Line {n}"), false)];
+        // One line (trial / Lite) + VB-CABLE: Game+Chat on Line 1, mic on VB.
+        let l = layout_from(&ids([vb.clone(), vac(1)].concat())).unwrap();
+        assert_eq!(l.kind, CableKind::Vac);
+        assert_eq!(l.game.id, "2");
+        assert_eq!(l.game_rec.unwrap().id, "3");
+        assert!(l.chat.is_none());
+        assert_eq!(l.mic_sink.unwrap().id, "0");
+        assert_eq!(l.mic_source.unwrap().id, "1");
+        // Three lines: Game, Chat, Mic all on VAC.
+        let l = layout_from(&ids([vb.clone(), vac(1), vac(2), vac(3)].concat())).unwrap();
+        assert_eq!(l.vac_lines, 3);
+        assert_eq!(l.chat.unwrap().id, "4");
+        assert_eq!(l.mic_sink.unwrap().id, "6");
+        assert_eq!(l.mic_source.unwrap().id, "7");
+        // Two lines, no VB-CABLE: Chat mixed, mic on Line 2.
+        let l = layout_from(&ids([vac(1), vac(2)].concat())).unwrap();
+        assert!(l.chat.is_none());
+        assert_eq!(l.mic_source.unwrap().id, "3");
+        // VB-Audio only.
+        let l = layout_from(&ids(vec![
+            ep("CABLE-A Input (VB-Audio Cable A)", "CABLE-A Input", true),
+            ep("CABLE-B Input (VB-Audio Cable B)", "CABLE-B Input", true),
+            vb[0].clone(),
+            vb[1].clone(),
+        ]))
+        .unwrap();
+        assert_eq!(l.kind, CableKind::Vb);
+        assert_eq!(l.chat.unwrap().id, "1");
+        assert!(layout_from(&vb).is_none());
+        assert_eq!(classify(&ep("Line 1 (Virtual Audio Cable)", "Line 1", true)), None);
     }
 
     #[test]

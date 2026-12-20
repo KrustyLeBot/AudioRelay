@@ -101,6 +101,12 @@ pub struct Device {
 }
 
 pub fn open_device(h: &Headset, s: &Settings) -> std::io::Result<Device> {
+    // The PC applies the Windows volume: the headset stays at 100 %.
+    match crate::mixer::max_playback(h.card) {
+        Ok(c) if !c.is_empty() => log(&format!("Volume set to 100 % on hw:{}: {}", h.card, c.join(", "))),
+        Ok(_) => {}
+        Err(e) => log(&format!("Cannot set the volume of hw:{}: {e}", h.card)),
+    }
     let period = (s.alsa_period_us as u64 * proto::SAMPLE_RATE as u64 / 1_000_000).max(16) as u32;
     let game = Pcm::open(h.card, h.game.device, Direction::Playback, h.game.channels, proto::SAMPLE_RATE, period, s.alsa_periods, false)?;
     let chat = match &h.chat {

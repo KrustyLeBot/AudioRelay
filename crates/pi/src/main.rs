@@ -7,6 +7,8 @@ mod cards;
 #[cfg(target_os = "linux")]
 mod fakepc;
 #[cfg(target_os = "linux")]
+mod mixer;
+#[cfg(target_os = "linux")]
 mod install;
 #[cfg(target_os = "linux")]
 mod server;

@@ -262,6 +262,9 @@ fn status_text(app: &App) -> String {
     if a.capture_chunk_us > 0 {
         t += &format!("  Blocs de capture Windows : {}\r\n", ms(a.capture_chunk_us));
     }
+    if !a.cables.is_empty() {
+        t += &format!("  Câbles : {}\r\n", a.cables);
+    }
     if !a.capture_path.is_empty() {
         t += &format!("  Capture : {}\r\n", a.capture_path);
     }
@@ -413,7 +416,7 @@ fn show_menu(hwnd: HWND) {
         add(MF_STRING, ID_PASSWORD, "Mot de passe du récepteur…");
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
         add(MF_STRING, ID_SETUP_HELP, "Aide : réglages Windows et Discord");
-        add(MF_STRING, ID_RENAME, "Régler Windows automatiquement");
+        add(MF_STRING, ID_RENAME, "Reconfigurer (câbles et Windows)");
         add(MF_STRING, ID_UPDATE, "Rechercher une mise à jour");
         add(MF_STRING, ID_LOG, "Ouvrir le journal");
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
@@ -429,7 +432,7 @@ fn show_menu(hwnd: HWND) {
 
 /// The setup table, with the device names as this PC shows them.
 fn help_text() -> String {
-    format!("Réglages AudioRelay :\n\n{}\n\nWindows : AudioRelay le règle tout seul (menu « Régler Windows automatiquement »).\nDiscord : Paramètres > Voix et vidéo.", devices::setup_table())
+    format!("Réglages AudioRelay :\n\n{}\n\nWindows : AudioRelay le règle tout seul (bouton « Reconfigurer »).\nDiscord : Paramètres > Voix et vidéo.", devices::setup_table())
 }
 
 fn on_command(hwnd: HWND, id: usize) {
@@ -457,8 +460,11 @@ fn on_command(hwnd: HWND, id: usize) {
         ID_PASSWORD => prompt_password(false),
         ID_SETUP_HELP => message_box(&help_text(), false),
         ID_RENAME => {
+            // Pick the cables again (driver changed...) and set Windows.
+            with_ctx(|c| c.app.audio.device_gen.fetch_add(1, Ordering::Relaxed));
+            let cables = devices::layout().map(|l| l.describe()).unwrap_or_else(|| "aucun câble virtuel".into());
             if devices::set_windows_defaults() {
-                message_box(&format!("Windows est réglé.\n\n{}", devices::setup_table()), false);
+                message_box(&format!("AudioRelay est reconfiguré ({cables}).\n\n{}", devices::setup_table()), false);
             } else {
                 message_box(&format!("Réglage automatique impossible. À faire à la main :\n\n{}", devices::setup_table()), false);
             }
@@ -559,19 +565,20 @@ fn first_run_checks() {
     if !missing_shown {
         with_ctx(|c| c.missing_shown = true);
         let m = devices::missing();
-        if m.vbcable || m.game {
-            let mut which = Vec::new();
-            if m.vbcable {
-                which.push("VB-CABLE (gratuit, pour le micro)");
+        if m.game {
+            if ask_yes_no(
+                "AudioRelay a besoin de Virtual Audio Cable (câble virtuel rapide).\n\n\
+                 Ouvrir la page de téléchargement ? Installez-le, redémarrez le PC, relancez AudioRelay : il règle tout seul le reste.",
+            ) {
+                open_url(app::VAC_URL);
             }
-            if m.game {
-                which.push("VB-CABLE A+B (Game et Chat séparés) ou Hi-Fi Cable (gratuit, Game seul)");
-            }
-            if ask_yes_no(&format!(
-                "AudioRelay a besoin des pilotes VB-Audio suivants pour créer ses périphériques :\n\n- {}\n\n\
-                 Ouvrir la page de téléchargement ? Ensuite : extraire le zip, clic droit sur le setup (x64) > Exécuter en tant qu'administrateur > Install Driver, puis redémarrer le PC. Le README détaille chaque étape.",
-                which.join("\n- ")
-            )) {
+            return;
+        }
+        if m.vbcable {
+            if ask_yes_no(
+                "Pas de micro virtuel : installez VB-CABLE (gratuit), ou passez Virtual Audio Cable à 3 lignes.\n\n\
+                 Ouvrir la page de VB-CABLE ?",
+            ) {
                 open_url(app::VB_CABLE_URL);
             }
             return;
@@ -698,6 +705,8 @@ fn prompt_password(wrong: bool) {
 
 const ID_COPY: usize = 1001;
 const ID_UPDATE_BTN: usize = 1002;
+const ID_RECONF_BTN: usize = 1003;
+static STATUS_RECONF: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static STATUS_UPDATE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 const COPY_BAR: i32 = 36;
 static STATUS_COPY: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -757,7 +766,11 @@ unsafe extern "system" fn status_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             let upd = STATUS_UPDATE.load(Ordering::Relaxed);
             if upd != 0 {
-                let _ = MoveWindow(HWND(upd as *mut _), 272, 4, 260, COPY_BAR - 8, true);
+                let _ = MoveWindow(HWND(upd as *mut _), 272, 4, 200, COPY_BAR - 8, true);
+            }
+            let rc = STATUS_RECONF.load(Ordering::Relaxed);
+            if rc != 0 {
+                let _ = MoveWindow(HWND(rc as *mut _), 478, 4, 200, COPY_BAR - 8, true);
             }
             let edit = STATUS_EDIT.load(Ordering::Relaxed);
             if edit != 0 {
@@ -772,6 +785,12 @@ unsafe extern "system" fn status_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_COMMAND if (wp.0 & 0xFFFF) == ID_UPDATE_BTN => {
             if let Some(tray) = with_ctx(|c| c.hwnd) {
                 on_command(tray, ID_UPDATE);
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND if (wp.0 & 0xFFFF) == ID_RECONF_BTN => {
+            if let Some(tray) = with_ctx(|c| c.hwnd) {
+                on_command(tray, ID_RENAME);
             }
             LRESULT(0)
         }
@@ -867,7 +886,7 @@ pub fn run(app: Arc<App>) {
             WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             272,
             4,
-            260,
+            200,
             COPY_BAR - 8,
             Some(status_hwnd),
             Some(HMENU(ID_UPDATE_BTN as isize as *mut _)),
@@ -877,6 +896,23 @@ pub fn run(app: Arc<App>) {
         .unwrap_or_default();
         SendMessageW(upd_btn, WM_SETFONT, Some(WPARAM(ui_font.0 as usize)), Some(LPARAM(1)));
         STATUS_UPDATE.store(upd_btn.0 as isize, Ordering::Relaxed);
+        let rc_btn = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("BUTTON"),
+            w!("Reconfigurer"),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            478,
+            4,
+            200,
+            COPY_BAR - 8,
+            Some(status_hwnd),
+            Some(HMENU(ID_RECONF_BTN as isize as *mut _)),
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default();
+        SendMessageW(rc_btn, WM_SETFONT, Some(WPARAM(ui_font.0 as usize)), Some(LPARAM(1)));
+        STATUS_RECONF.store(rc_btn.0 as isize, Ordering::Relaxed);
 
         let icons = [make_icon(IconColor::Green), make_icon(IconColor::Orange), make_icon(IconColor::Red), make_icon(IconColor::Grey)];
         let mut nid = NOTIFYICONDATAW {

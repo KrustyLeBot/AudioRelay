@@ -19,6 +19,7 @@ use windows::Win32::System::Threading::CreateMutexW;
 
 pub const REPO: &str = "KrustyLeBot/AudioRelay";
 pub const VB_CABLE_URL: &str = "https://vb-audio.com/Cable/";
+pub const VAC_URL: &str = "https://vac.muzychenko.net/en/download.htm";
 
 #[derive(Default)]
 pub struct UiState {
@@ -206,6 +207,7 @@ pub fn main() {
         local_filter: Mutex::new(settings.local_device()),
         cable_capture: AtomicBool::new(settings.cfg.get_bool("cable_capture", false)),
         low_latency_cables: AtomicBool::new(settings.cfg.get_bool("low_latency_cables", true)),
+        device_gen: AtomicU32::new(0),
     });
     let manual = settings.cfg.get("server").and_then(discovery::parse_manual);
     let client_id = settings.client_id();
@@ -293,8 +295,18 @@ fn watch_defaults(a: Arc<audio::Shared>) {
     while !a.stop.load(Ordering::Relaxed) {
         let mut ids: Vec<String> = devices::list().into_iter().map(|e| e.id).collect();
         ids.sort();
-        if ids != last && !devices::missing().game {
+        if ids != last {
+            // Devices changed (driver installed, cable added...): the audio
+            // threads pick their endpoints again.
+            if !last.is_empty() {
+                log("Device list changed; reconfiguring");
+                a.device_gen.fetch_add(1, Ordering::Relaxed);
+            }
             last = ids;
+            if devices::missing().game {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                continue;
+            }
             // Local mode off with the headset on this PC: the user may
             // want Windows to play on it directly.
             let filter = a.local_filter.lock().unwrap().clone();
@@ -306,7 +318,7 @@ fn watch_defaults(a: Arc<audio::Shared>) {
                 ui::queue_note(if ok {
                     format!("Windows avait changé : {}. Remis sur AudioRelay.", wrong.join(", "))
                 } else {
-                    format!("Windows a changé : {}. Menu « Régler Windows automatiquement ».", wrong.join(", "))
+                    format!("Windows a changé : {}. Bouton « Reconfigurer ».", wrong.join(", "))
                 });
             }
         }
