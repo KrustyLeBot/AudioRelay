@@ -139,6 +139,20 @@ unsafe fn describe(f: *const WAVEFORMATEX) -> Fmt {
     Fmt { kind, channels: w.nChannels as usize, rate: w.nSamplesPerSec, block: w.nBlockAlign as usize }
 }
 
+/// The Windows mixer works in float and loud games go past 1.0: bend the
+/// top 10 % smoothly instead of clipping hard (harsh distortion).
+#[inline]
+fn soft_clip(v: f32) -> f32 {
+    let a = v.abs();
+    if a <= 0.9 {
+        v
+    } else {
+        let x = (a - 0.9) / 0.1;
+        // x / (1 + x) rises from 0 to 1: output stays below 1.0.
+        (0.9 + 0.1 * x / (1.0 + x)).copysign(v)
+    }
+}
+
 /// Reads frame `f`, channel `c` (clamped to the available channels) as i16.
 #[inline]
 unsafe fn sample(data: *const u8, fmt: &Fmt, f: usize, c: usize) -> i16 {
@@ -146,10 +160,7 @@ unsafe fn sample(data: *const u8, fmt: &Fmt, f: usize, c: usize) -> i16 {
     let p = data.add(f * fmt.block);
     match fmt.kind {
         SampleKind::I16 => *(p as *const i16).add(c),
-        SampleKind::F32 => {
-            let v = *(p as *const f32).add(c);
-            (v.clamp(-1.0, 1.0) * 32767.0) as i16
-        }
+        SampleKind::F32 => (soft_clip(*(p as *const f32).add(c)) * 32767.0) as i16,
         SampleKind::I32 => (*(p as *const i32).add(c) >> 16) as i16,
         SampleKind::I24 => {
             let b = p.add(c * 3);
@@ -211,9 +222,34 @@ unsafe fn open_keepalive(dev: &IMMDevice) -> (Option<IAudioClient>, u32, bool) {
 unsafe fn open_loopback(id: &str) -> windows::core::Result<Loopback> {
     let dev = devices::device_by_id(id)?;
     let (keep, period_us, low) = open_keepalive(&dev);
+    let base = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+    // First choice: an IAudioClient3 loopback stream at the engine's minimum
+    // period, so Windows hands over blocks of ~3 ms instead of 10 ms.
+    if let Ok(c3) = dev.Activate::<IAudioClient3>(CLSCTX_ALL, None) {
+        if let Ok(mix) = c3.GetMixFormat() {
+            let (mut def, mut fund, mut min, mut max) = (0u32, 0u32, 0u32, 0u32);
+            let f = describe(mix);
+            let ok = f.rate == RATE
+                && c3.GetSharedModeEnginePeriod(mix, &mut def, &mut fund, &mut min, &mut max).is_ok()
+                && min > 0
+                && min < def
+                && c3.InitializeSharedAudioStream(base, min, mix, None).is_ok();
+            CoTaskMemFree(Some(mix as *const _));
+            if ok {
+                use windows::core::Interface;
+                let client: IAudioClient = c3.cast()?;
+                let event = Event::new()?;
+                client.SetEventHandle(event.0)?;
+                let capture: IAudioCaptureClient = client.GetService()?;
+                client.Start()?;
+                log(&format!("Low-latency loopback: {min} frames per block ({:?})", f));
+                return Ok(Loopback { client, capture, event, fmt: f, _keepalive: keep, engine_period_us: period_us, low_latency: low });
+            }
+            log("Low-latency loopback refused; using the 10 ms loopback");
+        }
+    }
     let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
     let want = pcm16(2, RATE);
-    let base = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
     let fmt = match client.Initialize(
         AUDCLNT_SHAREMODE_SHARED,
         base | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
@@ -475,10 +511,82 @@ struct MicOut {
     event: Event,
     buffer_frames: u32,
     period_frames: u32,
+    /// Format of the render buffer (mono 16-bit, or the mix format in
+    /// low-latency mode).
+    fmt: Fmt,
+    /// Low-latency stream on the cable's recording side (CABLE Output), so
+    /// that Discord's capture also runs at the smallest engine period.
+    _capture_keepalive: Option<IAudioClient>,
+}
+
+/// Writes mono i16 samples into a render buffer of format `fmt`.
+unsafe fn write_mono(dst: *mut u8, fmt: &Fmt, src: &[i16]) {
+    for (f, &v) in src.iter().enumerate() {
+        let p = dst.add(f * fmt.block);
+        for c in 0..fmt.channels {
+            match fmt.kind {
+                SampleKind::I16 => *(p as *mut i16).add(c) = v,
+                SampleKind::F32 => *(p as *mut f32).add(c) = v as f32 / 32768.0,
+                SampleKind::I32 => *(p as *mut i32).add(c) = (v as i32) << 16,
+                SampleKind::I24 => {
+                    let b = p.add(c * 3);
+                    let x = (v as i32) << 8;
+                    *b = x as u8;
+                    *b.add(1) = (x >> 8) as u8;
+                    *b.add(2) = (x >> 16) as u8;
+                }
+            }
+        }
+    }
+}
+
+/// Silent low-latency capture stream on the microphone's recording endpoint.
+unsafe fn capture_keepalive(id: &str) -> Option<IAudioClient> {
+    let dev = devices::device_by_id(id).ok()?;
+    let c3: IAudioClient3 = dev.Activate(CLSCTX_ALL, None).ok()?;
+    let mix = c3.GetMixFormat().ok()?;
+    let (mut def, mut fund, mut min, mut max) = (0u32, 0u32, 0u32, 0u32);
+    let ok = c3.GetSharedModeEnginePeriod(mix, &mut def, &mut fund, &mut min, &mut max).is_ok()
+        && min > 0
+        && min < def
+        && c3.InitializeSharedAudioStream(0, min, mix, None).is_ok()
+        && c3.Start().is_ok();
+    CoTaskMemFree(Some(mix as *const _));
+    if !ok {
+        return None;
+    }
+    log(&format!("Low-latency mic recording side: {min} frames"));
+    use windows::core::Interface;
+    c3.cast().ok()
 }
 
 unsafe fn open_mic_out(id: &str, rate: u32) -> windows::core::Result<MicOut> {
     let dev = devices::device_by_id(id)?;
+    let cap_keep = devices::find(Role::MicSource).and_then(|e| capture_keepalive(&e.id));
+    // Low latency first: IAudioClient3 at the minimum period, in the mix format.
+    if let Ok(c3) = dev.Activate::<IAudioClient3>(CLSCTX_ALL, None) {
+        if let Ok(mix) = c3.GetMixFormat() {
+            let f = describe(mix);
+            let (mut def, mut fund, mut min, mut max) = (0u32, 0u32, 0u32, 0u32);
+            let ok = f.rate == rate
+                && c3.GetSharedModeEnginePeriod(mix, &mut def, &mut fund, &mut min, &mut max).is_ok()
+                && min > 0
+                && min < def
+                && c3.InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, min, mix, None).is_ok();
+            CoTaskMemFree(Some(mix as *const _));
+            if ok {
+                use windows::core::Interface;
+                let client: IAudioClient = c3.cast()?;
+                let event = Event::new()?;
+                client.SetEventHandle(event.0)?;
+                let render: IAudioRenderClient = client.GetService()?;
+                let buffer_frames = client.GetBufferSize()?;
+                client.Start()?;
+                log(&format!("Low-latency mic playback: {min} frames per period ({f:?})"));
+                return Ok(MicOut { client, render, event, buffer_frames, period_frames: min, fmt: f, _capture_keepalive: cap_keep });
+            }
+        }
+    }
     let fmt = pcm16(1, rate);
     let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
     let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
@@ -492,7 +600,7 @@ unsafe fn open_mic_out(id: &str, rate: u32) -> windows::core::Result<MicOut> {
     let buffer_frames = client.GetBufferSize()?;
     let period_frames = ((def.max(10_000) as u64 * rate as u64) / 10_000_000) as u32;
     client.Start()?;
-    Ok(MicOut { client, render, event, buffer_frames, period_frames: period_frames.max(1) })
+    Ok(MicOut { client, render, event, buffer_frames, period_frames: period_frames.max(1), fmt: describe(&fmt), _capture_keepalive: cap_keep })
 }
 
 pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer) {
@@ -588,7 +696,7 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer) {
             unsafe {
                 match out.render.GetBuffer(n as u32) {
                     Ok(p) => {
-                        std::ptr::copy_nonoverlapping(scratch.as_ptr() as *const u8, p, n * 2);
+                        write_mono(p, &out.fmt, &scratch[..n]);
                         let _ = out.render.ReleaseBuffer(n as u32, 0);
                     }
                     Err(e) => break Some(e),
