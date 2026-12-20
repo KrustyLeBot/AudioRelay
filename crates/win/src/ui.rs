@@ -366,8 +366,8 @@ fn show_menu(hwnd: HWND) {
 }
 
 const HELP_TEXT: &str = "Réglages à faire une seule fois :\n\n\
-1. Windows > Paramètres > Son :\n   - Sortie : « AudioRelay Game » (ou « CABLE-A Input »)\n   - Entrée : « AudioRelay Mic » (ou « CABLE Output »)\n\n\
-2. Discord > Paramètres > Voix et vidéo :\n   - Périphérique de sortie : « AudioRelay Chat » (ou « CABLE-B Input »)\n   - Périphérique d'entrée : « AudioRelay Mic » (ou « CABLE Output »)\n\n\
+1. Windows > Paramètres > Système > Son :\n   - Sortie : « AudioRelay Game » (nom d'origine : CABLE-A Input ou Hi-Fi Cable Input)\n   - Entrée : « AudioRelay Mic » (nom d'origine : CABLE Output)\n\n\
+2. Discord > Paramètres > Voix et vidéo :\n   - Périphérique de sortie : « AudioRelay Chat » (CABLE-B Input).\n     Sans VB-CABLE A+B : « AudioRelay Game ».\n   - Périphérique d'entrée : « AudioRelay Mic » (CABLE Output)\n\n\
 Ces périphériques existent toujours, même quand le Pi est éteint : ces réglages ne bougent plus.";
 
 fn on_command(hwnd: HWND, id: usize) {
@@ -482,15 +482,18 @@ fn first_run_checks() {
     if !missing_shown {
         with_ctx(|c| c.missing_shown = true);
         let m = devices::missing();
-        if m.vbcable || m.vbcable_ab {
-            let which = match (m.vbcable, m.vbcable_ab) {
-                (true, true) => "VB-CABLE et VB-CABLE A+B",
-                (true, false) => "VB-CABLE",
-                _ => "VB-CABLE A+B",
-            };
+        if m.vbcable || m.game {
+            let mut which = Vec::new();
+            if m.vbcable {
+                which.push("VB-CABLE (gratuit, pour le micro)");
+            }
+            if m.game {
+                which.push("VB-CABLE A+B (Game et Chat séparés) ou Hi-Fi Cable (gratuit, Game seul)");
+            }
             if ask_yes_no(&format!(
-                "AudioRelay a besoin des pilotes gratuits {which} (VB-Audio) pour créer les périphériques Game, Chat et Micro.\n\n\
-                 Ouvrir la page de téléchargement ? Ensuite : extraire le zip, clic droit sur VBCABLE_Setup_x64.exe > Exécuter en tant qu'administrateur > Install Driver, puis redémarrer le PC."
+                "AudioRelay a besoin des pilotes VB-Audio suivants pour créer ses périphériques :\n\n- {}\n\n\
+                 Ouvrir la page de téléchargement ? Ensuite : extraire le zip, clic droit sur le setup (x64) > Exécuter en tant qu'administrateur > Install Driver, puis redémarrer le PC. Le README détaille chaque étape.",
+                which.join("\n- ")
             )) {
                 open_url(app::VB_CABLE_URL);
             }
@@ -500,7 +503,7 @@ fn first_run_checks() {
     if !rename_tried {
         with_ctx(|c| c.rename_tried = true);
         let done_before = app.settings.lock().unwrap().cfg.get("devices_renamed").is_some();
-        if !done_before && devices::missing().vbcable_ab == false {
+        if !done_before && !devices::missing().game {
             app::ensure_device_names(&app);
         }
     }

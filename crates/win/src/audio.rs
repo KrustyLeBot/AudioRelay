@@ -312,12 +312,19 @@ pub fn capture_thread(sh: Arc<Shared>) {
     let mut sent: u64 = 0;
 
     while !sh.stop.load(Ordering::Relaxed) {
-        let (Some(game), Some(chat)) = (devices::find(Role::Game), devices::find(Role::Chat)) else {
-            set_capture_error(&sh, Some("VB-CABLE A+B introuvable : installez-le (voir le README)".into()));
+        let Some(game) = devices::find_game() else {
+            set_capture_error(&sh, Some("Aucun câble pour Game : installez VB-CABLE A+B ou Hi-Fi Cable (voir le README)".into()));
             sleep_unless_stopped(&sh, 5000);
             continue;
         };
-        let opened = unsafe { open_loopback(&game.id).and_then(|g| open_loopback(&chat.id).map(|c| (g, c))) };
+        // Chat is optional: without its own cable it is mixed into Game.
+        let chat = devices::find(Role::Chat);
+        let opened = unsafe {
+            open_loopback(&game.id).and_then(|g| match &chat {
+                Some(c) => open_loopback(&c.id).map(|c| (g, Some(c))),
+                None => Ok((g, None)),
+            })
+        };
         let (g, c) = match opened {
             Ok(v) => v,
             Err(e) => {
@@ -327,11 +334,16 @@ pub fn capture_thread(sh: Arc<Shared>) {
                 continue;
             }
         };
-        log(&format!("Capturing Game='{}' ({:?}) Chat='{}' ({:?})", game.name, g.fmt, chat.name, c.fmt));
+        log(&format!(
+            "Capturing Game='{}' ({:?}) Chat={:?}",
+            game.name,
+            g.fmt,
+            chat.as_ref().map(|c| c.name.clone())
+        ));
         {
             let mut st = sh.status.lock().unwrap();
             st.game = game.name.clone();
-            st.chat = chat.name.clone();
+            st.chat = chat.as_ref().map(|c| c.name.clone()).unwrap_or_else(|| "mixé dans Game (pas de câble Chat séparé)".into());
             st.engine_period_us = g.engine_period_us;
             st.low_latency = g.low_latency;
             st.capture_error = None;
@@ -342,7 +354,10 @@ pub fn capture_thread(sh: Arc<Shared>) {
 
         let mut game_ring = Ring::new(2);
         let mut chat_ring = Ring::new(1);
-        let events = [g.event.0, c.event.0];
+        let events: Vec<HANDLE> = match &c {
+            Some(c) => vec![g.event.0, c.event.0],
+            None => vec![g.event.0],
+        };
         let err = loop {
             if sh.stop.load(Ordering::Relaxed) {
                 break None;
@@ -354,8 +369,10 @@ pub fn capture_thread(sh: Arc<Shared>) {
             if let Err(e) = unsafe { drain(&g, &mut game_ring, false) } {
                 break Some(e);
             }
-            if let Err(e) = unsafe { drain(&c, &mut chat_ring, true) } {
-                break Some(e);
+            if let Some(c) = &c {
+                if let Err(e) = unsafe { drain(c, &mut chat_ring, true) } {
+                    break Some(e);
+                }
             }
             let fpp = sh.link.frames_per_packet();
             if fpp == 0 {
@@ -404,7 +421,9 @@ pub fn capture_thread(sh: Arc<Shared>) {
         };
         unsafe {
             let _ = g.client.Stop();
-            let _ = c.client.Stop();
+            if let Some(c) = &c {
+                let _ = c.client.Stop();
+            }
         }
         if let Some(e) = err {
             log(&format!("Capture stopped: {e}; reopening"));

@@ -10,6 +10,11 @@
 //! | CABLE Input     (playback)      | internal: we play the headset mic here  |
 //! | CABLE-A/B Output (recording)    | internal, unused                        |
 //!
+//! Without VB-CABLE A+B (a paid "donationware" pack), the free VB-Audio
+//! Hi-Fi Cable can play the Game role; Chat is then mixed into Game
+//! (Discord set to the Game output) and the headset ChatMix dial has no
+//! effect.
+//!
 //! Game and Chat are captured with WASAPI loopback on the playback side, which
 //! taps the Windows mixer directly (the cable's own buffer adds nothing).
 //! Endpoint IDs never change, so Windows and Discord keep their defaults.
@@ -33,6 +38,9 @@ pub enum Role {
     MicSource,
     InternalA,
     InternalB,
+    /// Free alternative for Game: VB-Audio Hi-Fi Cable.
+    GameAlt,
+    InternalAlt,
 }
 
 impl Role {
@@ -44,6 +52,8 @@ impl Role {
             Role::MicSink => "AudioRelay interne (micro)",
             Role::InternalA => "AudioRelay interne (Game)",
             Role::InternalB => "AudioRelay interne (Chat)",
+            Role::GameAlt => "AudioRelay Game",
+            Role::InternalAlt => "AudioRelay interne (Game)",
         }
     }
 }
@@ -62,7 +72,9 @@ pub fn classify(e: &Endpoint) -> Option<Role> {
     let n = format!("{} | {}", e.desc, e.name).to_lowercase();
     let has = |s: &str| n.contains(&s.to_lowercase());
     if e.render {
-        if has("AudioRelay Game") || has("CABLE-A Input") {
+        if has("Hi-Fi Cable") {
+            Some(Role::GameAlt)
+        } else if has("AudioRelay Game") || has("CABLE-A Input") {
             Some(Role::Game)
         } else if has("AudioRelay Chat") || has("CABLE-B Input") {
             Some(Role::Chat)
@@ -71,6 +83,8 @@ pub fn classify(e: &Endpoint) -> Option<Role> {
         } else {
             None
         }
+    } else if has("Hi-Fi Cable") {
+        Some(Role::InternalAlt)
     } else if has("AudioRelay Mic") || (has("CABLE Output") && has("VB-Audio Virtual Cable")) {
         Some(Role::MicSource)
     } else if has("AudioRelay interne (Game)") || has("CABLE-A Output") {
@@ -132,6 +146,11 @@ pub fn find(role: Role) -> Option<Endpoint> {
     list().into_iter().find(|e| classify(e) == Some(role))
 }
 
+/// Game endpoint: VB-CABLE A, else the free Hi-Fi Cable.
+pub fn find_game() -> Option<Endpoint> {
+    find(Role::Game).or_else(|| find(Role::GameAlt))
+}
+
 pub fn device_by_id(id: &str) -> windows::core::Result<IMMDevice> {
     let en = enumerator()?;
     let w = wide(id);
@@ -139,15 +158,20 @@ pub fn device_by_id(id: &str) -> windows::core::Result<IMMDevice> {
 }
 
 pub struct Missing {
+    /// VB-CABLE (microphone) is missing.
     pub vbcable: bool,
-    pub vbcable_ab: bool,
+    /// Neither VB-CABLE A+B nor Hi-Fi Cable (Game) is present.
+    pub game: bool,
 }
 
 /// Which driver packs are missing.
 pub fn missing() -> Missing {
     let eps = list();
     let has = |r: Role| eps.iter().any(|e| classify(e) == Some(r));
-    Missing { vbcable: !(has(Role::MicSink) && has(Role::MicSource)), vbcable_ab: !(has(Role::Game) && has(Role::Chat)) }
+    Missing {
+        vbcable: !(has(Role::MicSink) && has(Role::MicSource)),
+        game: !(has(Role::Game) || has(Role::GameAlt)),
+    }
 }
 
 /// Renames the cable endpoints (needs administrator rights). Returns the
@@ -206,5 +230,8 @@ mod tests {
         assert_eq!(classify(&ep("AudioRelay Game (VB-Audio Cable A)", "AudioRelay Game", true)), Some(Role::Game));
         assert_eq!(classify(&ep("AudioRelay Mic (VB-Audio Virtual Cable)", "AudioRelay Mic", false)), Some(Role::MicSource));
         assert_eq!(classify(&ep("Speakers (Realtek(R) Audio)", "Speakers", true)), None);
+        assert_eq!(classify(&ep("Hi-Fi Cable Input (VB-Audio Hi-Fi Cable)", "Hi-Fi Cable Input", true)), Some(Role::GameAlt));
+        assert_eq!(classify(&ep("Hi-Fi Cable Output (VB-Audio Hi-Fi Cable)", "Hi-Fi Cable Output", false)), Some(Role::InternalAlt));
+        assert_eq!(classify(&ep("AudioRelay Game (VB-Audio Hi-Fi Cable)", "AudioRelay Game", true)), Some(Role::GameAlt));
     }
 }

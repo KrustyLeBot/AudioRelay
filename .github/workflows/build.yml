@@ -17,7 +17,7 @@ jobs:
   test-linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Unit tests
@@ -30,21 +30,22 @@ jobs:
   test-armv6:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: arm-unknown-linux-musleabihf
       - uses: Swatinem/rust-cache@v2
       - name: Install QEMU
-        run: sudo apt-get update && sudo apt-get install -y qemu-user-static
+        run: sudo apt-get update && sudo apt-get install -y qemu-user
       - name: Unit tests on emulated ARMv6 (Raspberry Pi 1)
         env:
-          CARGO_TARGET_ARM_UNKNOWN_LINUX_MUSLEABIHF_RUNNER: qemu-arm-static -cpu arm1176
+          CARGO_TARGET_ARM_UNKNOWN_LINUX_MUSLEABIHF_RUNNER: qemu-arm -cpu arm1176
         run: cargo test --release --target arm-unknown-linux-musleabihf -p audiorelay-core -p audiorelay-pi
 
   build-linux:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         include:
           - target: arm-unknown-linux-musleabihf
@@ -56,7 +57,7 @@ jobs:
           - target: x86_64-unknown-linux-musl
             asset: audiorelay-x86_64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -68,7 +69,7 @@ jobs:
       - name: Check binary
         run: |
           file target/${{ matrix.target }}/release/audiorelay
-          file target/${{ matrix.target }}/release/audiorelay | grep -q "statically linked"
+          file target/${{ matrix.target }}/release/audiorelay | grep -qE "statically linked|static-pie linked"
           cp target/${{ matrix.target }}/release/audiorelay ${{ matrix.asset }}
       - uses: actions/upload-artifact@v4
         with:
@@ -78,7 +79,7 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Unit tests
