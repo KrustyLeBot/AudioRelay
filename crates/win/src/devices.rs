@@ -196,6 +196,98 @@ pub fn missing() -> Missing {
     }
 }
 
+/// Short device name as Windows lists it ("CABLE-A Input").
+fn short(e: &Endpoint) -> String {
+    if e.desc.is_empty() { e.name.clone() } else { e.desc.clone() }
+}
+
+/// What to pick in Windows and Discord, with the names as this PC shows them.
+pub struct Plan {
+    pub windows_out: Option<Endpoint>,
+    pub windows_in: Option<Endpoint>,
+    pub discord_out: Option<Endpoint>,
+}
+
+pub fn plan() -> Plan {
+    let game = find_game();
+    let chat = find(Role::Chat).or_else(|| game.clone());
+    Plan { windows_out: game, windows_in: find(Role::MicSource), discord_out: chat }
+}
+
+/// The 4-line table shown to the user.
+pub fn setup_table() -> String {
+    let p = plan();
+    let n = |e: &Option<Endpoint>| e.as_ref().map(short).unwrap_or_else(|| "(pilote manquant)".into());
+    format!(
+        "Windows sortie  →  {}\nWindows entrée  →  {}\nDiscord sortie  →  {}\nDiscord micro  →  {}",
+        n(&p.windows_out),
+        n(&p.windows_in),
+        n(&p.discord_out),
+        n(&p.windows_in)
+    )
+}
+
+/// Sets the Windows default devices (no administrator rights needed):
+/// output = Game, communications output = Chat, input (all roles) = Mic.
+/// Uses the IPolicyConfig interface that the Sound control panel uses.
+pub fn set_windows_defaults() -> bool {
+    let p = plan();
+    let mut ok = true;
+    if let Some(g) = &p.windows_out {
+        ok &= set_default(&g.id, &[eConsole, eMultimedia]);
+    }
+    if let Some(c) = &p.discord_out {
+        ok &= set_default(&c.id, &[eCommunications]);
+    }
+    if let Some(m) = &p.windows_in {
+        ok &= set_default(&m.id, &[eConsole, eMultimedia, eCommunications]);
+    }
+    log(&format!("Windows default devices set: {}", if ok { "ok" } else { "partly failed" }));
+    ok
+}
+
+fn set_default(id: &str, roles: &[ERole]) -> bool {
+    use std::ffi::c_void;
+    use windows::core::{IUnknown, GUID, HRESULT, PCWSTR};
+    // CLSID_PolicyConfigClient / IID_IPolicyConfig (Windows 7 and later).
+    const CLSID: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+    const IID: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+    unsafe {
+        let unk: IUnknown = match CoCreateInstance(&CLSID, None, CLSCTX_ALL) {
+            Ok(u) => u,
+            Err(e) => {
+                log(&format!("PolicyConfig unavailable: {e}"));
+                return false;
+            }
+        };
+        let mut p: *mut c_void = std::ptr::null_mut();
+        if unk.query(&IID, &mut p).is_err() || p.is_null() {
+            log("IPolicyConfig not supported");
+            return false;
+        }
+        // vtable: 3 IUnknown methods, then GetMixFormat, GetDeviceFormat,
+        // ResetDeviceFormat, SetDeviceFormat, GetProcessingPeriod,
+        // SetProcessingPeriod, GetShareMode, SetShareMode, GetPropertyValue,
+        // SetPropertyValue, SetDefaultEndpoint (index 13).
+        let vtbl = *(p as *const *const usize);
+        type SetDefault = unsafe extern "system" fn(*mut c_void, PCWSTR, ERole) -> HRESULT;
+        type Release = unsafe extern "system" fn(*mut c_void) -> u32;
+        let set: SetDefault = std::mem::transmute(*vtbl.add(13));
+        let release: Release = std::mem::transmute(*vtbl.add(2));
+        let w = wide(id);
+        let mut ok = true;
+        for r in roles {
+            let hr = set(p, PCWSTR(w.as_ptr()), *r);
+            if hr.is_err() {
+                log(&format!("SetDefaultEndpoint({id}, {}) failed: {hr:?}", r.0));
+                ok = false;
+            }
+        }
+        release(p);
+        ok
+    }
+}
+
 /// Renames the cable endpoints (needs administrator rights). Returns the
 /// number renamed.
 pub fn rename_all() -> usize {

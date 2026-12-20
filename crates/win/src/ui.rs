@@ -366,7 +366,7 @@ fn show_menu(hwnd: HWND) {
         add(MF_STRING, ID_PASSWORD, "Mot de passe du récepteur…");
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
         add(MF_STRING, ID_SETUP_HELP, "Aide : réglages Windows et Discord");
-        add(MF_STRING, ID_RENAME, "Renommer les périphériques (administrateur)");
+        add(MF_STRING, ID_RENAME, "Régler Windows automatiquement");
         add(MF_STRING, ID_UPDATE, "Rechercher une mise à jour");
         add(MF_STRING, ID_LOG, "Ouvrir le journal");
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
@@ -380,10 +380,10 @@ fn show_menu(hwnd: HWND) {
     }
 }
 
-const HELP_TEXT: &str = "Réglages à faire une seule fois :\n\n\
-1. Windows > Paramètres > Système > Son :\n   - Sortie : « AudioRelay Game » (nom d'origine : CABLE-A Input ou Hi-Fi Cable Input)\n   - Entrée : « AudioRelay Mic » (nom d'origine : CABLE Output)\n\n\
-2. Discord > Paramètres > Voix et vidéo :\n   - Périphérique de sortie : « AudioRelay Chat » (CABLE-B Input).\n     Sans VB-CABLE A+B : « AudioRelay Game ».\n   - Périphérique d'entrée : « AudioRelay Mic » (CABLE Output)\n\n\
-Ces périphériques existent toujours, même quand le récepteur (Pi ou téléphone) est éteint : ces réglages ne bougent plus.";
+/// The setup table, with the device names as this PC shows them.
+fn help_text() -> String {
+    format!("Réglages AudioRelay :\n\n{}\n\nWindows : AudioRelay le règle tout seul (menu « Régler Windows automatiquement »).\nDiscord : Paramètres > Voix et vidéo.", devices::setup_table())
+}
 
 fn on_command(hwnd: HWND, id: usize) {
     match id {
@@ -397,14 +397,12 @@ fn on_command(hwnd: HWND, id: usize) {
         }
         ID_AUTOSTART => settings::set_autostart(!settings::autostart_enabled()),
         ID_PASSWORD => prompt_password(false),
-        ID_SETUP_HELP => message_box(HELP_TEXT, false),
+        ID_SETUP_HELP => message_box(&help_text(), false),
         ID_RENAME => {
-            if let Some(app) = with_ctx(|c| c.app.clone()) {
-                if app::ensure_device_names(&app) {
-                    message_box("Les périphériques s'appellent maintenant « AudioRelay Game », « AudioRelay Chat » et « AudioRelay Mic ».", false);
-                } else {
-                    message_box("Renommage annulé ou refusé. AudioRelay fonctionne aussi avec les noms d'origine (CABLE-A Input, CABLE-B Input, CABLE Output).", false);
-                }
+            if devices::set_windows_defaults() {
+                message_box(&format!("Windows est réglé.\n\n{}", devices::setup_table()), false);
+            } else {
+                message_box(&format!("Réglage automatique impossible. À faire à la main :\n\n{}", devices::setup_table()), false);
             }
         }
         ID_UPDATE => {
@@ -513,27 +511,28 @@ fn first_run_checks() {
     }
     if !rename_tried {
         with_ctx(|c| c.rename_tried = true);
-        let done_before = app.settings.lock().unwrap().cfg.get("devices_renamed").is_some();
+        let done_before = app.settings.lock().unwrap().cfg.get("defaults_set").is_some();
         if !done_before && !devices::missing().game {
-            app::ensure_device_names(&app);
+            let ok = devices::set_windows_defaults();
+            let mut st = app.settings.lock().unwrap();
+            st.cfg.set("defaults_set", "1");
+            st.cfg.set("welcome_shown", "1");
+            st.save();
+            drop(st);
+            with_ctx(|c| c.welcome_shown = true);
+            let head = if ok { "AudioRelay a réglé Windows." } else { "Réglage automatique impossible : faites-le à la main." };
+            message_box(&format!("{head}\n\n{}\n\nDiscord : Paramètres > Voix et vidéo.", devices::setup_table()), false);
         }
     }
     if !welcome_shown {
         with_ctx(|c| c.welcome_shown = true);
         let shown_before = app.settings.lock().unwrap().cfg.get_bool("welcome_shown", false);
         if !shown_before {
-            with_ctx(|c| {
-                notify(
-                    c,
-                    "AudioRelay est installé",
-                    "Choisissez « AudioRelay Game » comme sortie et « AudioRelay Mic » comme entrée par défaut, et « AudioRelay Chat » comme sortie dans Discord.",
-                )
-            });
-            let mut s = app.settings.lock().unwrap();
-            s.cfg.set("welcome_shown", "1");
-            s.save();
-            drop(s);
-            message_box(HELP_TEXT, false);
+            let mut st = app.settings.lock().unwrap();
+            st.cfg.set("welcome_shown", "1");
+            st.save();
+            drop(st);
+            message_box(&help_text(), false);
         }
     }
     // Password prompt when the Pi needs one.

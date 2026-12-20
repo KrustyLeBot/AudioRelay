@@ -112,17 +112,17 @@ statistics back twice per second; Windows adds its own mixer period
   devices *and* a microphone that an application can feed. So AudioRelay uses
   the signed VB-Audio drivers, installed once by the user (their licence does
   not allow bundling them in the exe):
-  - **VB-CABLE** (free) → the microphone (`CABLE Output` becomes `AudioRelay Mic`).
+  - **VB-CABLE** (free) → the microphone (`CABLE Input` / `CABLE Output`).
   - **VB-CABLE A+B** (donationware, you choose the price in the VB-Audio shop)
     → Game (`CABLE-A Input`) and Chat (`CABLE-B Input`). The headset's
     ChatMix dial then works.
   - Free alternative to A+B: **Hi-Fi Cable** (free) → Game only; Discord then
     plays into Game too (no separate Chat channel, ChatMix has no effect).
 
-  On first launch AudioRelay renames the cables (one UAC prompt) to
-  `AudioRelay Game`, `AudioRelay Chat` and `AudioRelay Mic`. If you refuse, it
-  still works with the original names. Endpoint IDs never change, so the
-  Windows and Discord defaults stay put. Our own signed driver remains possible
+  The cables keep their original names (an earlier version renamed them; it
+  confused more than it helped). On first launch AudioRelay sets the Windows
+  default devices itself (no administrator prompt). Endpoint IDs never change,
+  so the Windows and Discord defaults stay put. Our own signed driver remains possible
   later without changing anything else.
 - **Several PCs:** mixed on the Pi (it costs nothing in latency). The
   microphone is sent to every connected PC.
@@ -137,14 +137,15 @@ statistics back twice per second; Windows adds its own mixer period
 One exe, no installer.
 
 - First launch: checks the VB-Audio drivers (opens the download page if
-  missing), renames the devices (one UAC prompt), enables autostart at logon
-  (`HKCU\...\Run`), shows which devices to select, then asks for the Pi
-  password.
+  missing), sets the Windows default output, communication output and input,
+  enables autostart at logon (`HKCU\...\Run`), shows the 4-line table of
+  devices (Windows + Discord), then asks for the receiver password.
 - Later launches: silent, tray icon only. Icon colour: green = connected,
   orange = searching, red = needs attention (password, version), grey = paused.
 - Tooltip: `AudioRelay : 9 ms`. Menu (French): connection state, latency,
   detected headset, *Statistiques…*, *Pause*, *Démarrage automatique*,
-  *Mot de passe du Pi…*, help for the Windows/Discord settings, renaming,
+  *Mot de passe du récepteur…*, help for the Windows/Discord settings,
+  *Régler Windows automatiquement*,
   *Rechercher une mise à jour*, log, *Quitter*.
 - Files: `%APPDATA%\AudioRelay\config.ini` (settings; `server = <ip>` forces an
   address if discovery is blocked) and `audiorelay.log`.
@@ -457,39 +458,27 @@ Advanced → **2 channels, 16 bit, 48000 Hz**.
    info** → **Run anyway** (the exe is not code-signed).
 4. If Windows Firewall asks, allow AudioRelay on **private networks** (it
    listens for the Pi's discovery beacon).
-5. Accept the **UAC prompt**: it only renames the cables to `AudioRelay Game`,
-   `AudioRelay Chat`, `AudioRelay Mic`.
-6. A window explains the settings to make (next step). Then AudioRelay asks
-   for the **password** you chose on the Pi.
-7. The icon near the clock turns **green**; hover it to see the latency
+5. A window says Windows is set and shows the 4-line table (next step).
+   Then AudioRelay asks for the **password** you chose on the Pi.
+6. The icon near the clock turns **green**; hover it to see the latency
    (`AudioRelay : 9 ms`).
 
 ### 4.3 Choose the devices once
 
-- **Windows** → Settings → System → **Sound**:
-  - Output: **AudioRelay Game**
-  - Input: **AudioRelay Mic**
-- **Discord** → User Settings → **Voice & Video**:
-  - Output device: **AudioRelay Chat** (or **AudioRelay Game** if you
-    installed Hi-Fi Cable instead of A+B)
-  - Input device: **AudioRelay Mic**
-  - Optional: turn off Discord's *Automatic gain control* and noise suppression
-    if you prefer the raw headset microphone.
+At its first start AudioRelay sets the **Windows** part by itself and shows
+this table. You only do **Discord** (User Settings → Voice & Video):
 
-No need to rename anything yourself: AudioRelay renames the cables at its
-first start (one administrator prompt). If you rename them by hand anyway, it
-still finds them by their driver name (*VB-Audio Virtual Cable A/B*). Ignore
-the *In 16ch* devices the cable drivers also add.
-
-| Windows setting | Device (original name) |
+| Where | Pick |
 |---|---|
-| Default output | AudioRelay Game (CABLE-A Input) |
-| Default communication output (classic Sound panel) | AudioRelay Chat (CABLE-B Input) |
-| Default input and default communication input | AudioRelay Mic (CABLE Output) |
+| Windows output | **CABLE-A Input** |
+| Windows input | **CABLE Output** |
+| Discord output | **CABLE-B Input** |
+| Discord microphone | **CABLE Output** |
 
-These devices always exist, Pi on or off, so these settings never change
-again, even after a reboot. The menu item *Aide : réglages Windows et Discord*
-shows this list again.
+With Hi-Fi Cable instead of A+B: **Hi-Fi Cable Input** for both outputs.
+Ignore the *In 16ch* devices. Tray menu → *Régler Windows automatiquement*
+does the Windows part again, *Aide : réglages Windows et Discord* shows the
+table again. These devices always exist, receiver on or off: set once, done.
 
 ### 4.4 Check
 
@@ -554,7 +543,7 @@ only applies its low-latency Wi-Fi mode while the screen is on. New versions:
 | Icon stays orange "Recherche du récepteur (Pi ou Android)…" | Is the Pi on (`ssh user@audiorelay.local`, `audiorelay status`)? Some routers block discovery between Wi-Fi and Ethernet: add `server = <Pi IP address>` to `%APPDATA%\AudioRelay\config.ini` and restart AudioRelay |
 | "Mot de passe refusé" | Menu → *Mot de passe du récepteur…*; on the Pi `sudo audiorelay password` sets a new one |
 | "Mettez à jour AudioRelay sur le récepteur / sur ce PC" | Pi: `sudo audiorelay update`. PC: menu → *Rechercher une mise à jour* (or download the exe again) |
-| No sound, icon green | Windows output must be *AudioRelay Game*; `audiorelay status` must show the headset |
+| No sound, icon green | Windows output must be *CABLE-A Input* (tray menu → *Régler Windows automatiquement*); `audiorelay status` must show the headset |
 | Crackles | Check "Coupures sortie" and lost packets in the statistics; move the Wi-Fi key, try Ethernet, or set `alsa_periods = 3` / `jitter_min_us = 2000` |
 | Headset not detected | `audiorelay devices`; unplug/replug the dongle (hotplug is supported); see the profiles section |
 | Logs | Pi: `journalctl -u audiorelay -f`. PC: menu → *Ouvrir le journal* |
