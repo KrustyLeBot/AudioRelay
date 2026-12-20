@@ -625,6 +625,7 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
         }
 
         let mut vol_g = Volume::open(&game.id);
+        let mut chat_live = false;
         let mut lb_game = Ring::new(2);
         let mut lb_chat = Ring::new(1);
         let mut cb_game = Ring::new(2);
@@ -773,17 +774,32 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
                 // Not connected: keep the rings short.
                 game_ring.clear();
                 chat_ring.clear();
+                chat_live = false;
                 continue;
             }
-            // Keep Chat aligned with Game: bounded backlog.
-            if chat_ring.frames() > game_ring.frames() + 2 * fpp {
-                let extra = chat_ring.frames() - game_ring.frames() - fpp;
-                chat_ring.drop_front(extra);
+            // Chat comes in its own 10 ms blocks, out of step with Game's.
+            // Taking whatever was there cut it into pieces (zeros, then
+            // dropped backlog). Instead Chat runs a block behind Game, with
+            // no gaps: start once a block plus a packet is queued, restart
+            // only if it runs dry, trim if it piles up.
+            let block = (if use_cable { cb_chunk_us } else { lb_chunk_us }.max(1_000) as usize * RATE as usize / 1_000_000).max(fpp);
+            if c.is_some() {
+                if !chat_live && chat_ring.frames() >= block + fpp {
+                    chat_live = true;
+                }
+                if chat_ring.frames() > 3 * block + fpp {
+                    let extra = chat_ring.frames() - block - fpp;
+                    chat_ring.drop_front(extra);
+                }
             }
             while game_ring.frames() >= fpp {
                 // Time the sound left the Windows mixer.
                 let ts = game_ring.head_ts.saturating_sub(shift);
-                let chat_avail = chat_ring.frames().min(fpp);
+                if chat_live && chat_ring.frames() < fpp {
+                    chat_live = false;
+                    log("Chat stream ran dry; re-buffering");
+                }
+                let chat_avail = if chat_live { fpp } else { 0 };
                 for f in 0..fpp {
                     pkt[3 * f] = game_ring.data[2 * f];
                     pkt[3 * f + 1] = game_ring.data[2 * f + 1];
