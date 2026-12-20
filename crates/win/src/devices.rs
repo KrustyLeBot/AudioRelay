@@ -281,6 +281,28 @@ pub fn set_windows_defaults() -> bool {
     ok
 }
 
+/// Default-device roles that do not point at the AudioRelay cables, in
+/// French for the user ("sortie", "sortie communication", ...).
+pub fn wrong_defaults() -> Vec<&'static str> {
+    let p = plan();
+    let mut out = Vec::new();
+    let Ok(en) = enumerator() else { return out };
+    let checks: [(EDataFlow, ERole, &Option<Endpoint>, &'static str); 4] = [
+        (eRender, eConsole, &p.windows_out, "sortie"),
+        (eRender, eCommunications, &p.discord_out, "sortie communication"),
+        (eCapture, eConsole, &p.windows_in, "entrée"),
+        (eCapture, eCommunications, &p.windows_in, "entrée communication"),
+    ];
+    for (flow, role, want, label) in checks {
+        let Some(want) = want else { continue };
+        let cur = unsafe { en.GetDefaultAudioEndpoint(flow, role).and_then(|d| d.GetId()).map(|p| pwstr_to_string(p)) }.unwrap_or_default();
+        if cur != want.id {
+            out.push(label);
+        }
+    }
+    out
+}
+
 /// Current Windows default endpoint ids (output and input, all roles).
 pub fn defaults() -> Vec<String> {
     let mut out = Vec::new();

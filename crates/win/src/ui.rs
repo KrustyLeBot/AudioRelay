@@ -309,7 +309,17 @@ fn notify(ctx: &mut Ctx, title: &str, text: &str) {
     ctx.nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
 }
 
+static NOTE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Shows `text` as a tray notification at the next refresh (any thread).
+pub fn queue_note(text: String) {
+    *NOTE.lock().unwrap() = Some(text);
+}
+
 fn refresh(ctx: &mut Ctx) {
+    if let Some(n) = NOTE.lock().unwrap().take() {
+        notify(ctx, "AudioRelay", &n);
+    }
     let app = ctx.app.clone();
     let state = app.ui.lock().unwrap().state.clone();
     let color = state_color(&app, &state);

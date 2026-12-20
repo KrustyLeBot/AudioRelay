@@ -267,6 +267,13 @@ pub fn main() {
             .expect("local thread");
     }
 
+    // Windows defaults: checked at start and whenever the device list
+    // changes (a new headset, a driver install such as Voicemeeter...).
+    {
+        let a = audio.clone();
+        std::thread::Builder::new().name("defaults".into()).spawn(move || watch_defaults(a)).expect("defaults thread");
+    }
+
     ui::run(app.clone());
 
     // Quit.
@@ -274,6 +281,37 @@ pub fn main() {
     audio.stop.store(true, Ordering::Relaxed);
     std::thread::sleep(std::time::Duration::from_millis(300));
     log("Bye");
+}
+
+fn watch_defaults(a: Arc<audio::Shared>) {
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+    }
+    // Let the first-run setup go first.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let mut last: Vec<String> = Vec::new();
+    while !a.stop.load(Ordering::Relaxed) {
+        let mut ids: Vec<String> = devices::list().into_iter().map(|e| e.id).collect();
+        ids.sort();
+        if ids != last && !devices::missing().game {
+            last = ids;
+            // Local mode off with the headset on this PC: the user may
+            // want Windows to play on it directly.
+            let filter = a.local_filter.lock().unwrap().clone();
+            let leave = !a.local_enabled.load(Ordering::Relaxed) && devices::find_local(&filter).is_some();
+            let wrong = devices::wrong_defaults();
+            if !wrong.is_empty() && !leave {
+                log(&format!("Windows defaults not on AudioRelay: {wrong:?}; fixing"));
+                let ok = devices::set_windows_defaults();
+                ui::queue_note(if ok {
+                    format!("Windows avait changé : {}. Remis sur AudioRelay.", wrong.join(", "))
+                } else {
+                    format!("Windows a changé : {}. Menu « Régler Windows automatiquement ».", wrong.join(", "))
+                });
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
 }
 
 /// Checks GitHub for a newer build; downloads and restarts into it.
