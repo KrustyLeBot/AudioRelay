@@ -138,9 +138,11 @@ pub fn load_config() -> Config {
 fn save_config(c: &Config) -> io::Result<()> {
     std::fs::create_dir_all(CONF_DIR)?;
     std::fs::write(CONF_PATH, c.to_text(CONF_HEADER))?;
-    // Readable by the service user only.
-    let _ = quiet("chown", &[&format!("root:{SERVICE_USER}"), CONF_PATH]);
-    let _ = quiet("chmod", &["0640", CONF_PATH]);
+    // Readable by the service user only. It owns the file: the service
+    // runs with the audio group, not with the user's own group, so a
+    // root:<group> file was unreadable and the key was never loaded.
+    let _ = quiet("chown", &[SERVICE_USER, CONF_PATH]);
+    let _ = quiet("chmod", &["0600", CONF_PATH]);
     Ok(())
 }
 
