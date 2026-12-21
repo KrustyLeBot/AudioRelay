@@ -265,6 +265,9 @@ pub fn audio_thread(
     let mut xrun_seen: u32 = 0;
     let mut xrun_window = now_us();
     let mut xrun_logged = 0u64;
+    // Underruns with the loop on time (the only ones a longer buffer cures).
+    let mut short_buffer: u32 = 0;
+    let mut loop_on_time = false;
     // Figures for the log, to tell a late loop from a late USB driver.
     let mut dg = LoopFigures::default();
     let mut dg_at = now_us();
@@ -303,7 +306,7 @@ pub fn audio_thread(
                     if let Some(c) = &d.chat {
                         c.prefill();
                     }
-                    xrun_seen = underruns;
+                    xrun_seen = short_buffer;
                     xrun_window = now_us();
                     shared.device_present.store(true, Ordering::Release);
                     dev = Some(d);
@@ -334,6 +337,9 @@ pub fn audio_thread(
                 let (ready, xrun) = wait_writable(&d.game, 100);
                 let t1 = now_us();
                 dg.wait_max = dg.wait_max.max(t1 - t0);
+                // An underrun after a late loop is ours, not the buffer's:
+                // a longer buffer would not have helped.
+                loop_on_time = dg_prev_loop != 0 && t1 - dg_prev_loop < 2_500;
                 if dg_prev_loop != 0 {
                     dg.gap_max = dg.gap_max.max(t1 - dg_prev_loop);
                 }
@@ -342,6 +348,7 @@ pub fn audio_thread(
                 if xrun {
                     underruns += 1;
                     dg.xr_poll += 1;
+                    short_buffer += loop_on_time as u32;
                 }
                 if !ready {
                     // Timed out: device stalled or unplugged.
@@ -460,6 +467,7 @@ pub fn audio_thread(
                 Err(XferError::Xrun) => {
                     underruns += 1;
                     dg.xr_game += 1;
+                    short_buffer += loop_on_time as u32;
                 }
                 Err(XferError::Again) => {}
                 Err(XferError::Fatal(_)) => lost_device = true,
@@ -472,6 +480,7 @@ pub fn audio_thread(
                     Err(XferError::Xrun) => {
                         underruns += 1;
                         dg.xr_chat += 1;
+                        short_buffer += loop_on_time as u32;
                     }
                     _ => {}
                 }
@@ -481,7 +490,7 @@ pub fn audio_thread(
             dg_prev_delay = d.game.delay().unwrap_or(-1);
             let now_d = now_us();
             if now_d.saturating_sub(dg_at) >= 10_000_000 {
-                if dg.xr_poll + dg.xr_game + dg.xr_chat > 0 || mic_overruns != dg.mic_seen {
+                if dg.xr_poll + dg.xr_game + dg.xr_chat > 0 || mic_overruns != dg.mic_seen || dg.gap_max > 5_000 {
                     log(&format!(
                         "Audio loop, last 10 s: underruns game {} (seen by poll {}) chat {}, mic overruns {} | {} loops, longest gap {} µs, longest wait {} µs | output queue {}..{} frames (buffer {}), biggest drop between two loops {} frames",
                         dg.xr_game,
@@ -506,12 +515,12 @@ pub fn audio_thread(
             let now_x = now_us();
             if now_x.saturating_sub(xrun_window) >= 10_000_000 {
                 xrun_window = now_x;
-                xrun_seen = underruns;
-            } else if underruns.wrapping_sub(xrun_seen) >= 3 && now_x.saturating_sub(xrun_window) >= 500_000 {
+                xrun_seen = short_buffer;
+            } else if short_buffer.wrapping_sub(xrun_seen) >= 3 && now_x.saturating_sub(xrun_window) >= 500_000 {
                 xrun_window = now_x;
-                xrun_seen = underruns;
+                xrun_seen = short_buffer;
                 let extra = shared.extra_periods.load(Ordering::Relaxed);
-                if extra < 3 {
+                if extra < 2 {
                     shared.extra_periods.store(extra + 1, Ordering::Relaxed);
                     log(&format!("Output underruns ({underruns} so far): reopening with a buffer of {} periods", d.game.buffer / d.game.period.max(1) + 1));
                     grow_buffer = true;
@@ -553,7 +562,7 @@ pub fn audio_thread(
                                 for s in sources.iter().filter(|s| s.active) {
                                     if let Some(a) = s.addr {
                                         let n = proto::write_audio(&mut out, Kind::Mic, s.session, &h, &mic_pkt[..mic_fill]);
-                                        let _ = sock.send_to(&out[..n], a);
+                                        send_nowait(&sock, &out[..n], a);
                                     }
                                 }
                                 mic_fill = 0;
@@ -621,7 +630,7 @@ pub fn audio_thread(
                 }
                 if let Some(a) = s.addr {
                     let n = proto::write_stats(&mut out, s.session, st);
-                    let _ = sock.send_to(&out[..n], a);
+                    send_nowait(&sock, &out[..n], a);
                 }
                 s.last_stats.clone_from(st);
                 s.latency.clear();
@@ -679,6 +688,31 @@ fn format_client(name: &str, addr: Option<SocketAddr>, s: &proto::Stats) -> Stri
         s.packets_lost,
         s.packets_late
     )
+}
+
+/// Sends from the audio thread without ever waiting: when the Wi-Fi is
+/// slow its queue fills up and a plain send blocked the audio loop for up
+/// to half a second (measured), which cut the sound. A packet that does
+/// not fit is dropped.
+fn send_nowait(sock: &UdpSocket, buf: &[u8], to: std::net::SocketAddr) {
+    use std::os::fd::AsRawFd;
+    let std::net::SocketAddr::V4(a) = to else { return };
+    let sa = libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: a.port().to_be(),
+        sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes(a.ip().octets()) },
+        sin_zero: [0; 8],
+    };
+    unsafe {
+        libc::sendto(
+            sock.as_raw_fd(),
+            buf.as_ptr() as *const libc::c_void,
+            buf.len(),
+            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            &sa as *const libc::sockaddr_in as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        );
+    }
 }
 
 /// Ten seconds of the audio loop, for the log.
@@ -850,24 +884,29 @@ pub fn run(settings: Settings) -> std::io::Result<()> {
                 }
             }
         }
-        if tick % 2 == 0 {
-            shared.cpu_permille.store(cpu.sample(), Ordering::Relaxed);
+        // The Wi-Fi signal only every 10 s: reading it makes the driver
+        // ask the chip, and on a Pi that holds up the packets meanwhile
+        // (suspected cause of 10-30 ms of jitter with a perfect signal).
+        if tick % 20 == 0 {
             let li = sysinfo::link_info();
             shared.link.store(li.link, Ordering::Relaxed);
             shared.wifi_dbm.store(li.dbm as i64, Ordering::Relaxed);
             shared.wifi_quality.store(li.quality, Ordering::Relaxed);
+        }
+        if tick % 2 == 0 {
+            shared.cpu_permille.store(cpu.sample(), Ordering::Relaxed);
             if !settings.null_audio {
                 write_status_file(&settings, &shared);
             }
         }
-        // Wi-Fi figures in the log every 10 s while a PC is connected: a
+        // Wi-Fi figures in the log every 30 s while a PC is connected: a
         // change of access point, retries and losses explain most cuts.
-        if tick % 20 == 0 && !settings.null_audio && !shared.status.lock().map(|s| s.clients.is_empty()).unwrap_or(true) {
+        if tick % 60 == 30 && !settings.null_audio && !shared.status.lock().map(|s| s.clients.is_empty()).unwrap_or(true) {
             if let Some(w) = sysinfo::wifi_station() {
                 let p = wifi_prev.as_ref().filter(|p| p.ap == w.ap);
                 let d = |now: u64, before: Option<u64>| before.map(|b| now.saturating_sub(b)).unwrap_or(0);
                 log(&format!(
-                    "Wi-Fi, last 10 s: access point {}{}, signal {} dBm, tx {}, rx {}, retries {}, failed {}, beacons lost {}",
+                    "Wi-Fi, last 30 s: access point {}{}, signal {} dBm, tx {}, rx {}, retries {}, failed {}, beacons lost {}",
                     w.ap,
                     if wifi_prev.as_ref().is_some_and(|p| p.ap != w.ap) { " (CHANGED)" } else { "" },
                     w.signal,
