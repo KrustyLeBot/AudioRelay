@@ -163,7 +163,7 @@ pub fn roam_watch() -> io::Result<()> {
     let mut last_report: Option<Instant> = None;
     loop {
         std::thread::sleep(Duration::from_secs(1));
-        let Some(iface) = crate::sysinfo::wireless_ifaces().into_iter().next() else { continue };
+        let Some(iface) = crate::sysinfo::wifi_iface() else { continue };
         let li = crate::sysinfo::link_info();
         if li.link != audiorelay_core::proto::LINK_WIFI || li.dbm == 0 || li.dbm as i32 >= ROAM_BELOW_DBM {
             continue;

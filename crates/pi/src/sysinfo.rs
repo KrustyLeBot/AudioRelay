@@ -51,6 +51,13 @@ pub fn is_wireless(iface: &str) -> bool {
         || std::path::Path::new(&format!("/sys/class/net/{iface}/phy80211")).exists()
 }
 
+/// The Wi-Fi interface the sound travels on: the one with the default
+/// route (a USB 5 GHz adapter can sit next to the built-in Wi-Fi), else the
+/// first one.
+pub fn wifi_iface() -> Option<String> {
+    default_iface().filter(|i| is_wireless(i)).or_else(|| wireless_ifaces().into_iter().next())
+}
+
 /// All wireless interfaces.
 pub fn wireless_ifaces() -> Vec<String> {
     let mut v = Vec::new();
@@ -172,7 +179,7 @@ pub fn parse_station(text: &str) -> Option<WifiStation> {
 /// The first wireless interface's link counters (runs `iw`; not for the
 /// audio thread).
 pub fn wifi_station() -> Option<WifiStation> {
-    let iface = wireless_ifaces().into_iter().next()?;
+    let iface = wifi_iface()?;
     let out = std::process::Command::new("iw").args(["dev", &iface, "station", "dump"]).output().ok()?;
     parse_station(&String::from_utf8_lossy(&out.stdout))
 }
