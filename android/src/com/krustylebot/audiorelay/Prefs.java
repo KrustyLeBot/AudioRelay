@@ -11,6 +11,8 @@ final class Prefs {
     static final String OUTPUT_INDEX = "output_index";
     static final String KEEP_SCREEN = "keep_screen";
     static final String LOW_LATENCY = "low_latency";
+    /** Start when a USB headset is plugged in, stop when it is unplugged. */
+    static final String AUTO_USB = "auto_usb";
     static final String DEFAULT_NAME = "audiorelay-android";
 
     private Prefs() {}

@@ -128,6 +128,12 @@ public class MainActivity extends Activity {
         });
         root.addView(screen);
 
+        CheckBox auto = new CheckBox(this);
+        auto.setText("Démarrer quand le casque USB est branché, arrêter quand il est débranché");
+        auto.setChecked(p.getBoolean(Prefs.AUTO_USB, true));
+        auto.setOnCheckedChangeListener((b, on) -> Prefs.get(this).edit().putBoolean(Prefs.AUTO_USB, on).apply());
+        root.addView(auto);
+
         CheckBox low = new CheckBox(this);
         low.setText("Latence minimale (petites coupures possibles pendant les pics Wi-Fi)");
         low.setChecked(p.getBoolean(Prefs.LOW_LATENCY, false));

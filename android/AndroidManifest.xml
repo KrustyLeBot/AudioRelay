@@ -37,6 +37,22 @@
             </intent-filter>
         </activity>
 
+        <!-- Opened by Android when a USB audio device is plugged in. -->
+        <activity
+            android:name=".UsbActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.NoDisplay"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity="">
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+            </intent-filter>
+            <meta-data
+                android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
+                android:resource="@xml/usb_audio" />
+        </activity>
+
         <receiver
             android:name=".UpdateReceiver"
             android:exported="false" />

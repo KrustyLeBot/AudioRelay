@@ -37,6 +37,8 @@ import java.util.Locale;
  */
 public class RelayService extends Service {
     static final String ACTION_STOP = "com.krustylebot.audiorelay.STOP";
+    /** Started by plugging the USB headset in. */
+    static final String ACTION_USB = "com.krustylebot.audiorelay.USB";
     static final String ACTION_DEVICES = "com.krustylebot.audiorelay.DEVICES";
     static final String CHANNEL = "relay";
     static final int PORT = 47800;
@@ -62,6 +64,16 @@ public class RelayService extends Service {
 
         @Override
         public void onAudioDevicesRemoved(AudioDeviceInfo[] removed) {
+            boolean usb = false;
+            for (AudioDeviceInfo d : removed) {
+                usb |= Devices.isUsb(d);
+            }
+            if (usb && Devices.usbOutputs(audio).isEmpty() && Prefs.get(RelayService.this).getBoolean(Prefs.AUTO_USB, true)) {
+                Native.log("Casque USB débranché : arrêt automatique");
+                Prefs.get(RelayService.this).edit().putBoolean(Prefs.RUNNING, false).apply();
+                stopSelf();
+                return;
+            }
             applyDevices();
         }
     };
@@ -115,6 +127,9 @@ public class RelayService extends Service {
             return START_NOT_STICKY;
         }
         running = true;
+        if (ACTION_USB.equals(action)) {
+            Native.log("Casque USB branché : démarrage automatique");
+        }
         p.edit().putBoolean(Prefs.RUNNING, true).apply();
         registerNsd(name);
         handler.post(tick);

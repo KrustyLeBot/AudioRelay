@@ -33,9 +33,9 @@ The step-by-step setup is at the bottom: **[Tutorial](#tutorial-from-a-blank-ras
 
 | | |
 |---|---|
-| Channels | Game (stereo), Chat (mono, like the Arctis), Mic (mono, native headset rate, uncompressed) |
+| Channels | Game (stereo), Chat (mono, like the Arctis), Mic (mono, native headset rate) |
 | Latency target | 10 ms from the PC's audio to "ready to play" on the Pi (5 ms on Ethernet) |
-| Audio format | PCM 16-bit, 48 kHz, no lossy codec, 2.5 ms packets by default |
+| Audio format | PCM 16-bit, 48 kHz, 2.5 ms packets. While the receiver's Wi-Fi is weak: Opus, 10 ms packets (about 15 times fewer bytes, ~10 ms more latency); menu *Compression du son*: automatic, always, never |
 | Several PCs | Both can be connected; the Pi mixes them (integer sum + limiter, no added delay) |
 | Discovery | mDNS/DNS-SD `_audiorelay._udp.local` + UDP broadcast beacon every second. No IP address to type anywhere |
 | Security | Password set on the Pi at install, typed once on each PC (HMAC challenge/response, the password never travels) |
@@ -171,7 +171,8 @@ One exe, no installer.
   orange = searching, red = needs attention (password, version), grey = paused.
 - Tooltip: `AudioRelay : 9 ms`. Menu (French): connection state, latency,
   detected headset, *Statistiques…*, *Pause*, *Démarrage automatique*,
-  *Mot de passe du récepteur…*, help for the Windows/Discord settings,
+  *Mot de passe du récepteur…*, *Récepteur* (which one, when several are
+  found), *Compression du son*, help for the Windows/Discord settings,
   *Reconfigurer (câbles et Windows)*,
   *Rechercher une mise à jour*, log, *Quitter*.
 - The statistics window has *Copier (stats + journal)*, *Mettre à jour* and
@@ -275,6 +276,9 @@ to a Pi (same protocol, same password prompt, same statistics window).
   phone allows it, 48 kHz 16-bit, buffer of two bursts that grows by one burst
   after each underrun. The microphone is read in the same callback (the usual
   full-duplex pattern) and sent back to every PC.
+- **Starts by itself**: plugging a USB audio device in starts the receiver
+  without opening the app (Android asks once whether AudioRelay may open for
+  that device), unplugging it stops it. A checkbox in the app turns this off.
 - **Chat is mixed into Game** on Android: an app can only rely on one USB
   output, so the Arctis ChatMix dial has no effect here. If the dongle shows
   two USB outputs, *Changer de sortie USB* switches between them.
