@@ -284,6 +284,13 @@ pub fn main() {
             .expect("local thread");
     }
 
+    // A line of figures in the log now and then: enough to tell, after the
+    // fact, where the sound stopped (captured, handed over, played).
+    {
+        let a = audio.clone();
+        std::thread::Builder::new().name("diag".into()).spawn(move || log_figures(a)).expect("diag thread");
+    }
+
     // Windows defaults: checked at start and whenever the device list
     // changes (a new headset, a driver install such as Voicemeeter...).
     {
@@ -327,6 +334,40 @@ pub fn run_elevated_setup() -> bool {
         let _ = GetExitCodeProcess(info.hProcess, &mut code);
         let _ = windows::Win32::Foundation::CloseHandle(info.hProcess);
         code == 0
+    }
+}
+
+/// Logs the audio figures every 10 s for the first two minutes, then every
+/// 5 minutes.
+fn log_figures(a: Arc<audio::Shared>) {
+    let pct = |v: u16| v as u32 * 100 / 32767;
+    let mut n = 0u32;
+    while !a.stop.load(Ordering::Relaxed) {
+        audio::sleep_unless_stopped(&a, 10_000);
+        n += 1;
+        if n > 12 && n % 30 != 0 {
+            continue;
+        }
+        let s = a.status.lock().unwrap().clone();
+        log(&format!(
+            "Figures: local {} | captured L {} % R {} % chat {} % | to receiver {} packets | local: {} packets, played L {} % R {} % chat {} %, {} gaps, {} µs | wake capture {:?} local {:?} µs{}{}{}",
+            if a.local_active.load(Ordering::Relaxed) { "on" } else { "off" },
+            pct(s.capture_peak.0),
+            pct(s.capture_peak.1),
+            pct(s.capture_peak.2),
+            s.packets_sent,
+            s.local_packets,
+            pct(s.local_peak.0),
+            pct(s.local_peak.1),
+            pct(s.local_peak.2),
+            s.local_underruns,
+            s.local_latency_us,
+            s.capture_wake_us,
+            s.local_wake_us,
+            s.capture_error.map(|e| format!(" | capture error: {e}")).unwrap_or_default(),
+            s.local_error.map(|e| format!(" | local error: {e}")).unwrap_or_default(),
+            s.mic_error.map(|e| format!(" | mic error: {e}")).unwrap_or_default(),
+        ));
     }
 }
 

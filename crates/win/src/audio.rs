@@ -46,6 +46,8 @@ pub struct AudioStatus {
     /// Local mode: capture → plays in the headset (µs).
     pub local_latency_us: u32,
     pub local_underruns: u32,
+    /// Packets the local mode received from the capture thread.
+    pub local_packets: u32,
     pub local_error: Option<String>,
     /// Polling loops' wake-up interval (mean, max) in µs.
     pub local_wake_us: (u32, u32),

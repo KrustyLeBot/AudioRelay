@@ -342,6 +342,7 @@ pub fn local_thread(sh: Arc<Shared>, mut audio: spsc::Consumer, mut mic: spsc::P
             st.local_headset = hs.game.name.clone();
             st.local_error = None;
             st.local_underruns = 0;
+            st.local_packets = 0;
         }
         audio.drain(|_| {});
         sh.local_active.store(true, Ordering::Relaxed);
@@ -554,6 +555,7 @@ pub fn local_thread(sh: Arc<Shared>, mut audio: spsc::Consumer, mut mic: spsc::P
                 if let Ok(mut st) = sh.status.try_lock() {
                     st.local_latency_us = (lat_sum / lat_n) as u32 + sh.link.capture_us.load(Ordering::Relaxed);
                     st.local_underruns = jb.counters.underruns + glitches;
+                    st.local_packets = jb.counters.received;
                     st.local_peak = (peak[0], peak[1], peak[2]);
                     peak = [0; 3];
                 }
