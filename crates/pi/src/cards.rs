@@ -2,12 +2,12 @@
 //!
 //! A headset dongle usually shows up as one ALSA card with one or two
 //! playback devices (Game, Chat) and a capture device (microphone). The
-//! Arctis 7 exposes `hw:X,0` (stereo Game + mic) and `hw:X,1` (Chat).
+//! Arctis 7 exposes `hw:X,0` (mono Chat + mic) and `hw:X,1` (stereo Game).
 //!
 //! Routing is decided per card:
 //! 1. an entry in the profiles file (`usb_id = game:D chat:D mic:D`),
-//! 2. otherwise: two playback devices → device 0 is Game, device 1 is Chat;
-//!    one playback device → Chat is mixed into it.
+//! 2. otherwise: two playback devices → the first stereo one is Game, the
+//!    other is Chat; one playback device → Chat is mixed into it.
 
 use crate::alsa::{self, Direction};
 use audiorelay_core::proto::SAMPLE_RATE;
@@ -20,13 +20,13 @@ pub const DEFAULT_PROFILES: &str = "\
 #
 # One line per USB device:  <vendor>:<product> = game:<dev> [chat:<dev>] [mic:<dev>]
 # <dev> is the ALSA device number on the card (see `aplay -l` / `arecord -l`).
-# Without a line here, AudioRelay guesses: with two playback devices, device 0
-# is Game and device 1 is Chat; with a single one, Chat is mixed into it.
+# Without a line here, AudioRelay guesses: with two playback devices, the first
+# stereo one is Game and the other is Chat; with a single one, Chat is mixed into it.
 # Use `chat:none` to force mixing Chat into Game, `mic:none` to ignore a mic.
 #
 # Examples (SteelSeries Arctis 7, 2017 and 2019 models):
-# 1038:1260 = game:0 chat:1 mic:0
-# 1038:12ad = game:0 chat:1 mic:0
+# 1038:1260 = game:1 chat:0 mic:0
+# 1038:12ad = game:1 chat:0 mic:0
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,7 +150,13 @@ pub fn plan(
         return None;
     }
     let prof = profiles.iter().find(|(id, _)| *id == card.usb_id).map(|(_, p)| p.clone()).unwrap_or_default();
-    let game_dev = prof.game.filter(|d| card.playback.contains(d)).unwrap_or(card.playback[0]);
+    // Guess: Game is the first device that plays stereo. On a real Arctis 7
+    // device 0 is the mono Chat output and device 1 the stereo Game output;
+    // taking device 0 for Game played Game in mono and Chat on the stereo
+    // output.
+    let stereo = |d: &u32| probe_out(*d).is_some_and(|(_, hi)| hi >= 2);
+    let guess = card.playback.iter().copied().find(|d| stereo(d)).unwrap_or(card.playback[0]);
+    let game_dev = prof.game.filter(|d| card.playback.contains(d)).unwrap_or(guess);
     let chat_dev = match prof.chat {
         Some(forced) => forced.filter(|d| card.playback.contains(d) && *d != game_dev),
         None => card.playback.iter().copied().find(|d| *d != game_dev),
@@ -226,6 +232,15 @@ mod tests {
         assert_eq!(h.chat, Some(Output { device: 1, channels: 1 }));
         assert_eq!(h.mic.as_ref().unwrap().device, 0);
         assert_eq!(h.route_label(), "Game + Chat séparés + micro");
+    }
+
+    #[test]
+    fn real_arctis_7_mono_chat_first() {
+        // As seen on a real dongle: device 0 mono (Chat), device 1 stereo (Game).
+        let h = plan(&arctis(), &[], &|d| Some(if d == 0 { (1, 1) } else { (2, 2) }), &mic).unwrap();
+        assert_eq!(h.game, Output { device: 1, channels: 2 });
+        assert_eq!(h.chat, Some(Output { device: 0, channels: 1 }));
+        assert_eq!(h.mic.as_ref().unwrap().device, 0);
     }
 
     #[test]

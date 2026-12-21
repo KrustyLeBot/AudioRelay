@@ -243,9 +243,10 @@ On plug-in the Pi looks at the USB sound card:
 | One output, no mic | the output | mixed into it | silence |
 | Nothing plugged | ignored | ignored | silence |
 
-With two playback devices, device 0 is Game and device 1 is Chat (true for the
-Arctis 7). Override per USB id in `/etc/audiorelay/profiles.conf`, for example
-`1038:12ad = game:0 chat:1 mic:0`. `audiorelay devices` shows what was found
+With two playback devices, the first stereo one is Game and the other is Chat
+(on the Arctis 7: device 1 is the stereo Game output, device 0 the mono Chat
+output). Override per USB id in `/etc/audiorelay/profiles.conf`, for example
+`1038:12ad = game:1 chat:0 mic:0`. `audiorelay devices` shows what was found
 (`aplay -l` and `arecord -l` show the raw ALSA view).
 
 ## Android phone: `AudioRelay.apk`
@@ -440,8 +441,8 @@ aplay -l                # the headset should be listed as a USB card
 arecord -l              # the headset microphone
 ```
 
-For the Arctis 7, `aplay -l` shows one card with two devices (0 = Game,
-1 = Chat).
+For the Arctis 7, `aplay -l` shows one card with two devices (0 = Chat, mono;
+1 = Game, stereo).
 
 ### Wi-Fi key troubleshooting
 
