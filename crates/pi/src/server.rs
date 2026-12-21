@@ -23,7 +23,7 @@ use audiorelay_core::proto::{self, Kind};
 use audiorelay_core::spsc;
 use audiorelay_core::stats::{Avg, LatencyWindow};
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -64,6 +64,8 @@ pub struct Shared {
     pub net: NetShared,
     pub device_present: AtomicBool,
     pub device_lost: AtomicBool,
+    /// Periods added to the output buffer after repeated underruns.
+    pub extra_periods: AtomicU32,
     pub cpu_permille: AtomicU16,
     pub link: AtomicU8,
     pub wifi_dbm: AtomicI64,
@@ -100,7 +102,8 @@ pub struct Device {
     pub mic: Option<Pcm>,
 }
 
-pub fn open_device(h: &Headset, s: &Settings) -> std::io::Result<Device> {
+pub fn open_device(h: &Headset, s: &Settings, extra_periods: u32) -> std::io::Result<Device> {
+    let periods = s.alsa_periods + extra_periods;
     // The PC applies the Windows volume: the headset stays at 100 %.
     match crate::mixer::max_playback(h.card) {
         Ok(c) if !c.is_empty() => log(&format!("Volume set to 100 % on hw:{}: {}", h.card, c.join(", "))),
@@ -108,9 +111,9 @@ pub fn open_device(h: &Headset, s: &Settings) -> std::io::Result<Device> {
         Err(e) => log(&format!("Cannot set the volume of hw:{}: {e}", h.card)),
     }
     let period = (s.alsa_period_us as u64 * proto::SAMPLE_RATE as u64 / 1_000_000).max(16) as u32;
-    let game = Pcm::open(h.card, h.game.device, Direction::Playback, h.game.channels, proto::SAMPLE_RATE, period, s.alsa_periods, false)?;
+    let game = Pcm::open(h.card, h.game.device, Direction::Playback, h.game.channels, proto::SAMPLE_RATE, period, periods, false)?;
     let chat = match &h.chat {
-        Some(c) => match Pcm::open(h.card, c.device, Direction::Playback, c.channels, proto::SAMPLE_RATE, period, s.alsa_periods, false) {
+        Some(c) => match Pcm::open(h.card, c.device, Direction::Playback, c.channels, proto::SAMPLE_RATE, period, periods, false) {
             Ok(p) => Some(p),
             Err(e) => {
                 log(&format!("Chat output hw:{},{} unavailable ({e}), mixing Chat into Game", h.card, c.device));
@@ -419,6 +422,7 @@ pub fn audio_thread(
 
         // 5. Write to the headset.
         let mut lost_device = false;
+        let mut grow_buffer = false;
         if let Some(d) = &dev {
             let has_chat = d.chat.is_some();
             if !has_chat {
@@ -446,8 +450,8 @@ pub fn audio_thread(
                 }
             }
             // Underruns that keep coming: this Pi cannot hold so short a
-            // queue. Keep one more period queued (heard as latency, not as
-            // crackles); the hardware buffer has room for it.
+            // buffer. Reopen the output with one more period (heard as
+            // 1 ms of latency instead of crackles).
             let now_x = now_us();
             if now_x.saturating_sub(xrun_window) >= 10_000_000 {
                 xrun_window = now_x;
@@ -455,17 +459,14 @@ pub fn audio_thread(
             } else if underruns.wrapping_sub(xrun_seen) >= 3 && now_x.saturating_sub(xrun_window) >= 500_000 {
                 xrun_window = now_x;
                 xrun_seen = underruns;
-                let raised = d.game.raise_target();
-                if let Some(c) = &d.chat {
-                    c.raise_target();
-                }
-                match raised {
-                    Some(t) => log(&format!("Output underruns: queue raised to {} frames ({} underruns so far)", t, underruns)),
-                    None if now_x.saturating_sub(xrun_logged) >= 60_000_000 => {
-                        xrun_logged = now_x;
-                        log(&format!("Output underruns: queue already at its maximum, {} frames ({} underruns so far)", d.game.target(), underruns));
-                    }
-                    None => {}
+                let extra = shared.extra_periods.load(Ordering::Relaxed);
+                if extra < 8 {
+                    shared.extra_periods.store(extra + 1, Ordering::Relaxed);
+                    log(&format!("Output underruns ({underruns} so far): reopening with a buffer of {} periods", d.game.buffer / d.game.period.max(1) + 1));
+                    grow_buffer = true;
+                } else if now_x.saturating_sub(xrun_logged) >= 60_000_000 {
+                    xrun_logged = now_x;
+                    log(&format!("Output underruns ({underruns} so far): buffer already at its maximum, {} frames", d.game.buffer));
                 }
             }
             // 6. Microphone → every connected PC.
@@ -522,6 +523,8 @@ pub fn audio_thread(
         }
         if lost_device {
             drop_device(&mut dev, &shared, "Headset unplugged or failed");
+        } else if grow_buffer {
+            drop_device(&mut dev, &shared, "Reopening the output");
         }
 
         // 7. Statistics, twice per second.
@@ -759,7 +762,7 @@ pub fn run(settings: Settings) -> std::io::Result<()> {
             last_detect = Instant::now();
             shared.device_lost.store(false, Ordering::Release);
             match cards::detect(&settings.profiles) {
-                Some(h) => match open_device(&h, &settings) {
+                Some(h) => match open_device(&h, &settings, shared.extra_periods.load(Ordering::Relaxed)) {
                     Ok(d) => {
                         shared.device_present.store(true, Ordering::Release);
                         let _ = tx.send(AudioCmd::Device(Box::new(d)));

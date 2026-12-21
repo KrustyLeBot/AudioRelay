@@ -157,8 +157,7 @@ pub struct Pcm {
     pub period: u32,
     pub buffer: u32,
     /// Playback: frames kept queued (the stream starts at this fill and the
-    /// writer is woken one period below it). The hardware buffer is larger,
-    /// so this can grow without reopening the device.
+    /// writer is woken one period below it).
     target: std::sync::atomic::AtomicU32,
 }
 
@@ -259,12 +258,11 @@ impl Pcm {
             ioctl(self.fd, HW_PARAMS, &mut *p as *mut HwParams as *mut c_void)?;
             Ok(p)
         };
-        // Playback: a hardware buffer four times the wanted fill (room to
-        // raise the fill after underruns). Exact request first, then
-        // progressively looser.
-        let roomy = if self.dir == Direction::Playback { (periods * 4).max(12) } else { periods };
-        let p = try_params(period_frames, period_frames, roomy, roomy)
-            .or_else(|_| try_params(period_frames, period_frames, periods, periods))
+        // The hardware buffer is exactly the wanted fill: the USB driver
+        // keeps as many packets in flight as the buffer has periods, so a
+        // roomier buffer is that much latency (measured: 12 periods gave
+        // 14 ms). Exact request first, then progressively looser.
+        let p = try_params(period_frames, period_frames, periods, periods)
             .or_else(|_| try_params(period_frames, period_frames * 4, periods, periods + 2))
             .or_else(|_| try_params(period_frames / 2, period_frames * 8, 2, 8))
             .or_else(|_| try_params(16, 8192, 2, 32))?;
@@ -321,23 +319,6 @@ impl Pcm {
     /// Playback fill target, in frames.
     pub fn target(&self) -> u32 {
         self.target.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Raises the playback fill target by one period, if the hardware
-    /// buffer has room. Returns the new target.
-    pub fn raise_target(&self) -> Option<u32> {
-        let t = self.target();
-        let new = (t + self.period).min(self.buffer);
-        if new == t {
-            return None;
-        }
-        self.target.store(new, std::sync::atomic::Ordering::Relaxed);
-        if self.apply_sw().is_err() {
-            self.target.store(t, std::sync::atomic::Ordering::Relaxed);
-            let _ = self.apply_sw();
-            return None;
-        }
-        Some(new)
     }
 
     /// Playback: queues silence up to the fill target, which starts the
