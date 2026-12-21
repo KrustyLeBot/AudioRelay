@@ -60,6 +60,93 @@ RuntimeDirectoryMode=0755
 WantedBy=multi-user.target
 ";
 
+pub const ROAM_UNIT_PATH: &str = "/etc/systemd/system/audiorelay-roam.service";
+
+/// Runs as root next to the audio service: it only asks NetworkManager for
+/// a Wi-Fi scan when the signal is weak (see `roam_watch`).
+const ROAM_UNIT: &str = "[Unit]
+Description=AudioRelay - moves to a closer Wi-Fi access point when the signal is weak
+After=network.target NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/audiorelay roam
+Restart=always
+RestartSec=5
+Nice=5
+
+[Install]
+WantedBy=multi-user.target
+";
+
+/// Signal under which a scan is asked for, and how often.
+const ROAM_BELOW_DBM: i16 = -62;
+const ROAM_EVERY_S: u64 = 12;
+
+fn current_ap(iface: &str) -> Option<String> {
+    let out = Command::new("iw").args(["dev", iface, "link"]).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    text.lines().find_map(|l| l.trim().strip_prefix("Connected to ")).and_then(|r| r.split_whitespace().next()).map(|s| s.to_string())
+}
+
+/// `audiorelay roam`: on a mesh (several access points, one name) Linux
+/// stays on the first access point until its signal is very bad, and the
+/// sound breaks long before. A scan lets the system see the closer access
+/// points and move to the best one, so one is asked for whenever the
+/// signal is weak. Nothing happens while the signal is good: a scan costs
+/// a short gap in the sound.
+pub fn roam_watch() -> io::Result<()> {
+    let mut last_scan: Option<std::time::Instant> = None;
+    let mut ap = String::new();
+    let mut no_nmcli = false;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let Some(iface) = crate::sysinfo::wireless_ifaces().into_iter().next() else { continue };
+        let li = crate::sysinfo::link_info();
+        if li.link != audiorelay_core::proto::LINK_WIFI || li.dbm == 0 {
+            continue;
+        }
+        if let Some(now_ap) = current_ap(&iface) {
+            if now_ap != ap {
+                if !ap.is_empty() {
+                    log(&format!("Wi-Fi: moved from access point {ap} to {now_ap}, signal now {} dBm", li.dbm));
+                }
+                ap = now_ap;
+            }
+        }
+        if li.dbm >= ROAM_BELOW_DBM || last_scan.is_some_and(|t| t.elapsed().as_secs() < ROAM_EVERY_S) {
+            continue;
+        }
+        last_scan = Some(std::time::Instant::now());
+        let ok = quiet("nmcli", &["device", "wifi", "rescan", "ifname", &iface]);
+        if ok {
+            log(&format!("Wi-Fi weak ({} dBm on {ap}): scan asked, to move to a closer access point", li.dbm));
+        } else if !no_nmcli {
+            no_nmcli = true;
+            log("Wi-Fi weak but the scan was refused (nmcli missing or busy); will keep trying quietly");
+        }
+    }
+}
+
+/// Writes and starts the roaming helper unit (root only). Also called at
+/// every service start, so that an update done by an older version, which
+/// does not know this unit, still gets it.
+fn install_roam_unit() {
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let same = std::fs::read_to_string(ROAM_UNIT_PATH).is_ok_and(|t| t == ROAM_UNIT);
+    if !same {
+        if std::fs::write(ROAM_UNIT_PATH, ROAM_UNIT).is_err() {
+            return;
+        }
+        let _ = quiet("systemctl", &["daemon-reload"]);
+        let _ = quiet("systemctl", &["enable", "audiorelay-roam"]);
+    }
+    // Restart: the binary may be new.
+    let _ = quiet("systemctl", &["--no-block", "restart", "audiorelay-roam"]);
+}
+
 const NM_CONF: &str = "# Written by audiorelay install: Wi-Fi power saving adds latency spikes.
 [connection]
 wifi.powersave = 2
@@ -223,6 +310,8 @@ pub fn install() -> io::Result<()> {
     run_cmd("systemctl", &["enable", "audiorelay"]);
     run_cmd("systemctl", &["restart", "audiorelay"]);
     println!("  ✓ service systemd « audiorelay » activé et démarré");
+    install_roam_unit();
+    println!("  ✓ changement de borne Wi-Fi automatique quand le signal est faible");
     println!();
     println!("Terminé. État : audiorelay status    Journal : journalctl -u audiorelay -f");
     Ok(())
@@ -231,7 +320,8 @@ pub fn install() -> io::Result<()> {
 pub fn uninstall() -> io::Result<()> {
     require_root()?;
     let _ = quiet("systemctl", &["disable", "--now", "audiorelay"]);
-    for p in [UNIT_PATH, NM_CONF_PATH, BIN_PATH] {
+    let _ = quiet("systemctl", &["disable", "--now", "audiorelay-roam"]);
+    for p in [UNIT_PATH, ROAM_UNIT_PATH, NM_CONF_PATH, BIN_PATH] {
         let _ = std::fs::remove_file(p);
     }
     let _ = std::fs::remove_dir_all(CONF_DIR);
@@ -244,6 +334,7 @@ pub fn uninstall() -> io::Result<()> {
 /// Applied at every service start (as root): Wi-Fi power save off on all
 /// wireless interfaces, CPU governor `performance`.
 pub fn tune(verbose: bool) {
+    install_roam_unit();
     for iface in crate::sysinfo::wireless_ifaces() {
         let ok = quiet("iw", &["dev", &iface, "set", "power_save", "off"]) || quiet("iwconfig", &[&iface, "power", "off"]);
         if verbose {
@@ -283,6 +374,7 @@ pub fn update() -> io::Result<()> {
         run_cmd("systemctl", &["daemon-reload"]);
     }
     run_cmd("systemctl", &["restart", "audiorelay"]);
+    install_roam_unit();
     println!("Service redémarré.");
     Ok(())
 }

@@ -75,6 +75,7 @@ fn main() {
         "uninstall" => install::uninstall(),
         "update" => install::update(),
         "password" => install::password(),
+        "roam" => install::roam_watch(),
         "tune" => {
             install::tune(true);
             Ok(())

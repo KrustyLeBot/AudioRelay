@@ -216,6 +216,14 @@ sudo audiorelay uninstall
 journalctl -u audiorelay -f # logs
 ```
 
+On a mesh Wi-Fi (several access points with one name) Linux keeps the first
+access point until its signal is very bad. `install` therefore adds a small
+helper service, `audiorelay-roam`: when the signal drops under -62 dBm it asks
+NetworkManager for a scan every 12 s, which lets the system move to a closer
+access point. It does nothing while the signal is good (a scan is a short gap
+in the sound). Its log: `journalctl -u audiorelay-roam`.
+
+
 `install` also disables Wi-Fi power saving (persistently, re-applied at every
 start), sets the CPU governor to `performance`, creates the `audiorelay`
 system user in the `audio` group and allows real-time priority.
