@@ -825,6 +825,7 @@ pub fn run(settings: Settings) -> std::io::Result<()> {
     let mut cpu = sysinfo::CpuMeter::default();
     let mut last_detect = Instant::now() - Duration::from_secs(10);
     let mut announced_missing = false;
+    let mut wifi_prev: Option<sysinfo::WifiStation> = None;
     let mut tick = 0u64;
     loop {
         let _ = beacon.send_to(&bbuf[..blen], ("255.255.255.255", proto::BEACON_PORT));
@@ -857,6 +858,26 @@ pub fn run(settings: Settings) -> std::io::Result<()> {
             shared.wifi_quality.store(li.quality, Ordering::Relaxed);
             if !settings.null_audio {
                 write_status_file(&settings, &shared);
+            }
+        }
+        // Wi-Fi figures in the log every 10 s while a PC is connected: a
+        // change of access point, retries and losses explain most cuts.
+        if tick % 20 == 0 && !settings.null_audio && !shared.status.lock().map(|s| s.clients.is_empty()).unwrap_or(true) {
+            if let Some(w) = sysinfo::wifi_station() {
+                let p = wifi_prev.as_ref().filter(|p| p.ap == w.ap);
+                let d = |now: u64, before: Option<u64>| before.map(|b| now.saturating_sub(b)).unwrap_or(0);
+                log(&format!(
+                    "Wi-Fi, last 10 s: access point {}{}, signal {} dBm, tx {}, rx {}, retries {}, failed {}, beacons lost {}",
+                    w.ap,
+                    if wifi_prev.as_ref().is_some_and(|p| p.ap != w.ap) { " (CHANGED)" } else { "" },
+                    w.signal,
+                    w.tx_bitrate,
+                    w.rx_bitrate,
+                    d(w.tx_retries, p.map(|p| p.tx_retries)),
+                    d(w.tx_failed, p.map(|p| p.tx_failed)),
+                    d(w.beacon_loss, p.map(|p| p.beacon_loss)),
+                ));
+                wifi_prev = Some(w);
             }
         }
         tick += 1;

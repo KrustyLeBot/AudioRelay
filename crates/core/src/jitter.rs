@@ -152,6 +152,9 @@ const ONE: u32 = 1 << 16;
 const HIST_BINS: usize = 256;
 const HIST_BIN_US: i64 = 250;
 const SEGMENT_US: u64 = 5_000_000;
+/// Queued audio beyond the margin that is dropped at once instead of
+/// being played faster.
+const BACKLOG_US: i64 = 20_000;
 /// Rate corrections (Q16 per frame): 0.4 % normally, 1 % for a large excess.
 const SLEW_SMALL: u32 = 262;
 const SLEW_LARGE: u32 = 655;
@@ -521,7 +524,18 @@ impl JitterBuffer {
         } else {
             let err = self.window_min - self.margin;
             let deadband = (self.fpp / 8).max(2);
-            self.pending = if err > deadband || err < 0 { err } else { 0 };
+            if err > self.us_to_frames(BACKLOG_US) {
+                // A backlog (the network stalled, then delivered everything
+                // at once): playing 1 % faster would take ten seconds per
+                // 100 ms. Drop it in one go; the stall was already heard.
+                self.read_pos += err;
+                self.frac = 0;
+                self.fade_in = FADE_IN;
+                self.counters.dropped_frames = self.counters.dropped_frames.wrapping_add(err as u32);
+                self.pending = 0;
+            } else {
+                self.pending = if err > deadband || err < 0 { err } else { 0 };
+            }
         }
         self.window_acc = 0;
         self.window_min = i64::MAX;

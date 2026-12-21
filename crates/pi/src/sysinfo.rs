@@ -132,3 +132,62 @@ mod tests {
         assert_eq!(parse_wireless(t, "wlan1"), None);
     }
 }
+
+/// Counters of the Wi-Fi link, from `iw dev <iface> station dump`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WifiStation {
+    pub ap: String,
+    pub signal: String,
+    pub tx_bitrate: String,
+    pub rx_bitrate: String,
+    pub tx_retries: u64,
+    pub tx_failed: u64,
+    pub beacon_loss: u64,
+}
+
+pub fn parse_station(text: &str) -> Option<WifiStation> {
+    let mut w = WifiStation::default();
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("Station ") {
+            w.ap = rest.split_whitespace().next().unwrap_or("").to_string();
+            continue;
+        }
+        let Some((k, v)) = t.split_once(':') else { continue };
+        let v = v.trim();
+        let num = || v.split_whitespace().next().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
+        match k.trim() {
+            "signal" => w.signal = v.split_whitespace().take(2).collect::<Vec<_>>().join(" "),
+            "tx bitrate" => w.tx_bitrate = v.split_whitespace().take(2).collect::<Vec<_>>().join(" "),
+            "rx bitrate" => w.rx_bitrate = v.split_whitespace().take(2).collect::<Vec<_>>().join(" "),
+            "tx retries" => w.tx_retries = num(),
+            "tx failed" => w.tx_failed = num(),
+            "beacon loss" => w.beacon_loss = num(),
+            _ => {}
+        }
+    }
+    (!w.ap.is_empty()).then_some(w)
+}
+
+/// The first wireless interface's link counters (runs `iw`; not for the
+/// audio thread).
+pub fn wifi_station() -> Option<WifiStation> {
+    let iface = wireless_ifaces().into_iter().next()?;
+    let out = std::process::Command::new("iw").args(["dev", &iface, "station", "dump"]).output().ok()?;
+    parse_station(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(test)]
+mod station_tests {
+    use super::*;
+
+    #[test]
+    fn parses_station_dump() {
+        let t = "Station aa:bb:cc:dd:ee:ff (on wlan0)\n\tinactive time:\t10 ms\n\ttx retries:\t1234\n\ttx failed:\t5\n\tbeacon loss:\t2\n\tsignal:  \t-33 [-33] dBm\n\ttx bitrate:\t65.0 MBit/s\n\trx bitrate:\t72.2 MBit/s\n";
+        let w = parse_station(t).unwrap();
+        assert_eq!(w.ap, "aa:bb:cc:dd:ee:ff");
+        assert_eq!((w.tx_retries, w.tx_failed, w.beacon_loss), (1234, 5, 2));
+        assert_eq!(w.tx_bitrate, "65.0 MBit/s");
+        assert_eq!(w.signal, "-33 [-33]");
+    }
+}

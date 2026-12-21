@@ -27,6 +27,98 @@ pub struct UiState {
     pub stats: Option<Stats>,
     pub stats_at: u64,
     pub discovered: Option<String>,
+    /// One row per 5 s, newest last (an hour at most).
+    pub history: std::collections::VecDeque<HistoryRow>,
+}
+
+/// Five seconds of the link, for the history in the statistics window.
+#[derive(Clone, Default)]
+pub struct HistoryRow {
+    /// Local time, "HH:MM:SS".
+    pub time: String,
+    /// 0 = no receiver, 1 = receiver, 2 = headset on this PC.
+    pub mode: u8,
+    /// Latency samples seen (0: connected but no figure).
+    pub samples: u32,
+    pub latency_avg_us: u32,
+    pub latency_max_us: u32,
+    pub jitter_buffer_us: u32,
+    pub jitter_us: u32,
+    pub lost: u32,
+    pub late: u32,
+    pub cuts: u32,
+    pub wifi_dbm: i16,
+}
+
+pub const HISTORY_ROW_S: u64 = 5;
+const HISTORY_ROWS: usize = 720;
+
+/// Samples the statistics twice a second and files them by 5 s.
+fn record_history(app: Arc<App>) {
+    use windows::Win32::System::SystemInformation::GetLocalTime;
+    let mut row = HistoryRow::default();
+    let (mut sum, mut jb_sum, mut n) = (0u64, 0u64, 0u64);
+    // Cumulative counters at the previous sample (None: no receiver then).
+    let mut prev: Option<(u32, u32, u32)> = None;
+    let mut ticks = 0u64;
+    while !app.audio.stop.load(Ordering::Relaxed) {
+        audio::sleep_unless_stopped(&app.audio, 500);
+        ticks += 1;
+        let local = app.audio.local_active.load(Ordering::Relaxed);
+        let stats = {
+            let u = app.ui.lock().unwrap();
+            u.stats.clone().filter(|_| now_us().saturating_sub(u.stats_at) < 2_000_000 && u.state.as_ref().is_some_and(|s| s.is_connected()))
+        };
+        if local {
+            let a = app.audio.status.lock().unwrap();
+            row.mode = 2;
+            if a.local_latency_us > 0 {
+                sum += a.local_latency_us as u64;
+                n += 1;
+                row.latency_max_us = row.latency_max_us.max(a.local_latency_us);
+            }
+            row.cuts = row.cuts.max(a.local_underruns);
+            prev = None;
+        } else if let Some(s) = stats {
+            row.mode = row.mode.max(1);
+            if s.samples > 0 {
+                sum += (s.latency_avg_us + s.capture_us) as u64;
+                jb_sum += s.jitter_buffer_us as u64;
+                n += 1;
+                row.latency_max_us = row.latency_max_us.max(s.latency_max_us + s.capture_us);
+                row.jitter_us = row.jitter_us.max(s.jitter_us);
+            }
+            row.wifi_dbm = s.wifi_dbm;
+            if let Some((lost, late, cuts)) = prev {
+                // A counter that went down means the receiver restarted.
+                row.lost += s.packets_lost.saturating_sub(lost);
+                row.late += s.packets_late.saturating_sub(late);
+                row.cuts += s.alsa_underruns.saturating_sub(cuts);
+            }
+            prev = Some((s.packets_lost, s.packets_late, s.alsa_underruns));
+        } else {
+            prev = None;
+        }
+        if ticks % (HISTORY_ROW_S * 2) != 0 {
+            continue;
+        }
+        let t = unsafe { GetLocalTime() };
+        row.time = format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond);
+        row.samples = n as u32;
+        if n > 0 {
+            row.latency_avg_us = (sum / n) as u32;
+            row.jitter_buffer_us = (jb_sum / n) as u32;
+        }
+        let mut u = app.ui.lock().unwrap();
+        if u.history.len() >= HISTORY_ROWS {
+            u.history.pop_front();
+        }
+        u.history.push_back(std::mem::take(&mut row));
+        drop(u);
+        sum = 0;
+        jb_sum = 0;
+        n = 0;
+    }
 }
 
 pub struct App {
@@ -284,6 +376,10 @@ pub fn main() {
             .expect("local thread");
     }
 
+    {
+        let a = app.clone();
+        std::thread::Builder::new().name("history".into()).spawn(move || record_history(a)).expect("history thread");
+    }
     // A line of figures in the log now and then: enough to tell, after the
     // fact, where the sound stopped (captured, handed over, played).
     {

@@ -298,7 +298,67 @@ fn status_text(app: &App) -> String {
         t += &format!("  ⚠ {e}\r\n");
     }
     t += &format!("  Paquets envoyés : {}\r\n", a.packets_sent);
+    t += &history_text(&u.history);
     t
+}
+
+/// The last minutes, one line per 5 s, newest first, with a bar for the
+/// worst latency (one block per 10 ms).
+fn history_text(h: &std::collections::VecDeque<crate::app::HistoryRow>) -> String {
+    let mut t = String::from("\r\nHISTORIQUE (une ligne par 5 s, la plus récente en haut)\r\n");
+    if h.is_empty() {
+        t += "  (rien encore)\r\n";
+        return t;
+    }
+    let with: Vec<&crate::app::HistoryRow> = h.iter().filter(|r| r.samples > 0).collect();
+    let minutes = h.len() as u64 * crate::app::HISTORY_ROW_S / 60;
+    if !with.is_empty() {
+        let avg = with.iter().map(|r| r.latency_avg_us as u64).sum::<u64>() / with.len() as u64;
+        let max = with.iter().map(|r| r.latency_max_us).max().unwrap_or(0);
+        t += &format!(
+            "  Sur {} min : latence moyenne {}, pire {} ; paquets perdus {}, en retard {} ; coupures {} ; sans récepteur {} s\r\n",
+            minutes.max(1),
+            ms(avg as u32),
+            ms(max),
+            h.iter().filter(|r| r.mode == 1).map(|r| r.lost as u64).sum::<u64>(),
+            h.iter().filter(|r| r.mode == 1).map(|r| r.late as u64).sum::<u64>(),
+            h.iter().filter(|r| r.mode == 1).map(|r| r.cuts as u64).sum::<u64>(),
+            h.iter().filter(|r| r.mode == 0).count() as u64 * crate::app::HISTORY_ROW_S,
+        );
+    }
+    t += "  heure     moyenne    pire      tampon   gigue   perdus retard coupures signal\r\n";
+    for r in h.iter().rev().take(240) {
+        match r.mode {
+            0 => t += &format!("  {}  pas de récepteur\r\n", r.time),
+            _ if r.samples == 0 => t += &format!("  {}  {}\r\n", r.time, if r.mode == 2 { "casque sur ce PC" } else { "connecté, pas de son mesuré" }),
+            2 => t += &format!("  {}  {:>8}  {:>8}  casque sur ce PC  {}\r\n", r.time, ms(r.latency_avg_us), ms(r.latency_max_us), bar(r.latency_max_us)),
+            _ => {
+                t += &format!(
+                    "  {}  {:>8}  {:>8}  {:>8} {:>8}  {:>5} {:>6} {:>8} {:>4}  {}\r\n",
+                    r.time,
+                    ms(r.latency_avg_us),
+                    ms(r.latency_max_us),
+                    ms(r.jitter_buffer_us),
+                    ms(r.jitter_us),
+                    r.lost,
+                    r.late,
+                    r.cuts,
+                    r.wifi_dbm,
+                    bar(r.latency_max_us)
+                )
+            }
+        }
+    }
+    t
+}
+
+fn bar(us: u32) -> String {
+    let n = ((us + 5_000) / 10_000).min(30) as usize;
+    let mut s = "█".repeat(n);
+    if us > 305_000 {
+        s.push('+');
+    }
+    s
 }
 
 /// Peak level as a percentage of full scale.
@@ -364,7 +424,16 @@ fn refresh(ctx: &mut Ctx) {
         if text != ctx.status_text {
             let w = wide(&text);
             unsafe {
+                // Keep the scroll position (the history is below the fold):
+                // EM_GETFIRSTVISIBLELINE, then EM_LINESCROLL after the update.
+                let first = SendMessageW(ctx.status_edit, 0x00CE, None, None).0;
+                let _ = SendMessageW(ctx.status_edit, WM_SETREDRAW, Some(WPARAM(0)), None);
                 let _ = SetWindowTextW(ctx.status_edit, PCWSTR(w.as_ptr()));
+                if first > 0 {
+                    let _ = SendMessageW(ctx.status_edit, 0x00B6, Some(WPARAM(0)), Some(LPARAM(first)));
+                }
+                let _ = SendMessageW(ctx.status_edit, WM_SETREDRAW, Some(WPARAM(1)), None);
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(ctx.status_edit), None, true);
             }
             ctx.status_text = text;
         }
