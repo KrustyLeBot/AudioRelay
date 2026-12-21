@@ -265,6 +265,11 @@ pub fn audio_thread(
     let mut xrun_seen: u32 = 0;
     let mut xrun_window = now_us();
     let mut xrun_logged = 0u64;
+    // Figures for the log, to tell a late loop from a late USB driver.
+    let mut dg = LoopFigures::default();
+    let mut dg_at = now_us();
+    let mut dg_prev_loop = 0u64;
+    let mut dg_prev_delay = -1i64;
     let mut mic_overruns: u32 = 0;
     let mut mic_fill = 0usize;
     let mut mic_seq: u32 = 0;
@@ -325,9 +330,18 @@ pub fn audio_thread(
         // 2. Wait for the clock: the Game output, or a timer without headset.
         let period = match &dev {
             Some(d) => {
+                let t0 = now_us();
                 let (ready, xrun) = wait_writable(&d.game, 100);
+                let t1 = now_us();
+                dg.wait_max = dg.wait_max.max(t1 - t0);
+                if dg_prev_loop != 0 {
+                    dg.gap_max = dg.gap_max.max(t1 - dg_prev_loop);
+                }
+                dg_prev_loop = t1;
+                dg.loops += 1;
                 if xrun {
                     underruns += 1;
+                    dg.xr_poll += 1;
                 }
                 if !ready {
                     // Timed out: device stalled or unplugged.
@@ -378,6 +392,13 @@ pub fn audio_thread(
             // Simulated output: one period queued.
             None => period as i64,
         };
+        if dev.is_some() {
+            dg.delay_min = dg.delay_min.min(delay_frames);
+            dg.delay_max = dg.delay_max.max(delay_frames);
+            if dg_prev_delay >= 0 {
+                dg.drop_max = dg.drop_max.max(dg_prev_delay - delay_frames);
+            }
+        }
         let measure = dev.is_some() || params.null_audio;
         let ch3 = proto::UPSTREAM_CHANNELS;
         game_acc[..period * 2].iter_mut().for_each(|v| *v = 0);
@@ -436,7 +457,10 @@ pub fn audio_thread(
             let gout = to_device(&game_mix[..period * 2], 2, gch, &mut dev_out);
             match write_all(&d.game, &dev_out[..gout]) {
                 Ok(()) => {}
-                Err(XferError::Xrun) => underruns += 1,
+                Err(XferError::Xrun) => {
+                    underruns += 1;
+                    dg.xr_game += 1;
+                }
                 Err(XferError::Again) => {}
                 Err(XferError::Fatal(_)) => lost_device = true,
             }
@@ -445,9 +469,36 @@ pub fn audio_thread(
                 let n = to_device(&chat_mix[..period], 1, c.channels as usize, &mut dev_out);
                 match c.write(&dev_out[..n]) {
                     Err(XferError::Fatal(_)) => lost_device = true,
-                    Err(XferError::Xrun) => underruns += 1,
+                    Err(XferError::Xrun) => {
+                        underruns += 1;
+                        dg.xr_chat += 1;
+                    }
                     _ => {}
                 }
+            }
+            // What is queued right after the write: the next look shows
+            // how much the driver took in between.
+            dg_prev_delay = d.game.delay().unwrap_or(-1);
+            let now_d = now_us();
+            if now_d.saturating_sub(dg_at) >= 10_000_000 {
+                if dg.xr_poll + dg.xr_game + dg.xr_chat > 0 || mic_overruns != dg.mic_seen {
+                    log(&format!(
+                        "Audio loop, last 10 s: underruns game {} (seen by poll {}) chat {}, mic overruns {} | {} loops, longest gap {} µs, longest wait {} µs | output queue {}..{} frames (buffer {}), biggest drop between two loops {} frames",
+                        dg.xr_game,
+                        dg.xr_poll,
+                        dg.xr_chat,
+                        mic_overruns.wrapping_sub(dg.mic_seen),
+                        dg.loops,
+                        dg.gap_max,
+                        dg.wait_max,
+                        dg.delay_min,
+                        dg.delay_max,
+                        d.game.buffer,
+                        dg.drop_max
+                    ));
+                }
+                dg = LoopFigures { mic_seen: mic_overruns, ..Default::default() };
+                dg_at = now_d;
             }
             // Underruns that keep coming: this Pi cannot hold so short a
             // buffer. Reopen the output with one more period (heard as
@@ -460,7 +511,7 @@ pub fn audio_thread(
                 xrun_window = now_x;
                 xrun_seen = underruns;
                 let extra = shared.extra_periods.load(Ordering::Relaxed);
-                if extra < 8 {
+                if extra < 3 {
                     shared.extra_periods.store(extra + 1, Ordering::Relaxed);
                     log(&format!("Output underruns ({underruns} so far): reopening with a buffer of {} periods", d.game.buffer / d.game.period.max(1) + 1));
                     grow_buffer = true;
@@ -628,6 +679,26 @@ fn format_client(name: &str, addr: Option<SocketAddr>, s: &proto::Stats) -> Stri
         s.packets_lost,
         s.packets_late
     )
+}
+
+/// Ten seconds of the audio loop, for the log.
+struct LoopFigures {
+    loops: u32,
+    gap_max: u64,
+    wait_max: u64,
+    delay_min: i64,
+    delay_max: i64,
+    drop_max: i64,
+    xr_poll: u32,
+    xr_game: u32,
+    xr_chat: u32,
+    mic_seen: u32,
+}
+
+impl Default for LoopFigures {
+    fn default() -> Self {
+        LoopFigures { loops: 0, gap_max: 0, wait_max: 0, delay_min: i64::MAX, delay_max: 0, drop_max: 0, xr_poll: 0, xr_game: 0, xr_chat: 0, mic_seen: 0 }
+    }
 }
 
 fn drop_device(dev: &mut Option<Box<Device>>, shared: &Shared, why: &str) {
