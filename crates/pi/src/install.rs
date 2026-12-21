@@ -89,6 +89,46 @@ fn current_ap(iface: &str) -> Option<String> {
     text.lines().find_map(|l| l.trim().strip_prefix("Connected to ")).and_then(|r| r.split_whitespace().next()).map(|s| s.to_string())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SeenAp {
+    signal: u32,
+    chan: String,
+    in_use: bool,
+    bssid: String,
+    ssid: String,
+}
+
+/// Parses `nmcli -t -e no -f SIGNAL,CHAN,IN-USE,BSSID,SSID device wifi list`
+/// (the BSSID holds five colons, the SSID comes last and may hold more).
+fn parse_wifi_list(text: &str) -> Vec<SeenAp> {
+    text.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(':').collect();
+            if f.len() < 10 {
+                return None;
+            }
+            Some(SeenAp { signal: f[0].trim().parse().ok()?, chan: f[1].trim().to_string(), in_use: f[2].contains('*'), bssid: f[3..9].join(":"), ssid: f[9..].join(":") })
+        })
+        .collect()
+}
+
+/// Asks wpa_supplicant (over D-Bus, as NetworkManager does) to move to
+/// another access point of the current network.
+fn ask_roam(iface: &str, bssid: &str) -> Result<(), String> {
+    let run = |args: &[&str]| -> Result<String, String> {
+        let o = Command::new("busctl").args(args).output().map_err(|e| format!("busctl: {e}"))?;
+        if o.status.success() {
+            Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
+        } else {
+            Err(String::from_utf8_lossy(&o.stderr).trim().to_string())
+        }
+    };
+    // Answer: o "/fi/w1/wpa_supplicant1/Interfaces/0"
+    let path = run(&["--system", "call", "fi.w1.wpa_supplicant1", "/fi/w1/wpa_supplicant1", "fi.w1.wpa_supplicant1", "GetInterface", "s", iface])?;
+    let path = path.split('"').nth(1).ok_or_else(|| format!("unexpected answer: {path}"))?.to_string();
+    run(&["--system", "call", "fi.w1.wpa_supplicant1", &path, "fi.w1.wpa_supplicant1.Interface", "Roam", "s", bssid]).map(|_| ())
+}
+
 /// `audiorelay roam`: on a mesh (several access points, one name) Linux
 /// stays on the first access point until its signal is very bad, and the
 /// sound breaks long before. A scan lets the system see the closer access
@@ -119,11 +159,42 @@ pub fn roam_watch() -> io::Result<()> {
         }
         last_scan = Some(std::time::Instant::now());
         let ok = quiet("nmcli", &["device", "wifi", "rescan", "ifname", &iface]);
-        if ok {
-            log(&format!("Wi-Fi weak ({} dBm on {ap}): scan asked, to move to a closer access point", li.dbm));
-        } else if !no_nmcli {
-            no_nmcli = true;
-            log("Wi-Fi weak but the scan was refused (nmcli missing or busy); will keep trying quietly");
+        if !ok {
+            if !no_nmcli {
+                no_nmcli = true;
+                log("Wi-Fi weak but the scan was refused (nmcli missing or busy); will keep trying quietly");
+            }
+            continue;
+        }
+        // Let the scan finish, then look at what it found.
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        let out = Command::new("nmcli").args(["-t", "-e", "no", "-f", "SIGNAL,CHAN,IN-USE,BSSID,SSID", "device", "wifi", "list", "ifname", &iface, "--rescan", "no"]).output();
+        let seen = out.map(|o| parse_wifi_list(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default();
+        let Some(cur) = seen.iter().find(|a| a.in_use).cloned() else {
+            log(&format!("Wi-Fi weak ({} dBm on {ap}): scan done, but the current access point is not in the list ({} seen)", li.dbm, seen.len()));
+            continue;
+        };
+        let mut same: Vec<&SeenAp> = seen.iter().filter(|a| a.ssid == cur.ssid && !a.in_use).collect();
+        same.sort_by(|a, b| b.signal.cmp(&a.signal));
+        let list = same.iter().map(|a| format!("{} {} % ch {}", a.bssid, a.signal, a.chan)).collect::<Vec<_>>().join(", ");
+        log(&format!(
+            "Wi-Fi weak ({} dBm, {} % on {} ch {}): other access points of the same network: {}",
+            li.dbm,
+            cur.signal,
+            cur.bssid,
+            cur.chan,
+            if list.is_empty() { "none seen".into() } else { list }
+        ));
+        // Clearly better (12 points of signal, about 6 dB): go there. The
+        // system rarely does it by itself before the signal is very bad.
+        if let Some(best) = same.first().filter(|b| b.signal >= cur.signal + 12) {
+            if current_ap(&iface).is_some_and(|a| !a.eq_ignore_ascii_case(&cur.bssid)) {
+                continue; // it moved by itself meanwhile
+            }
+            match ask_roam(&iface, &best.bssid) {
+                Ok(()) => log(&format!("Wi-Fi: asked to move to {} ({} % instead of {} %)", best.bssid, best.signal, cur.signal)),
+                Err(e) => log(&format!("Wi-Fi: could not ask to move to {}: {e}", best.bssid)),
+            }
         }
     }
 }
@@ -377,4 +448,18 @@ pub fn update() -> io::Result<()> {
     install_roam_unit();
     println!("Service redémarré.");
     Ok(())
+}
+
+#[cfg(test)]
+mod roam_tests {
+    use super::*;
+
+    #[test]
+    fn parses_the_wifi_list() {
+        let t = "45:2: :AA:BB:CC:DD:EE:01:Home\n82:2:*:AA:BB:CC:DD:EE:02:Home\n30:11: :AA:BB:CC:DD:EE:03:Other: net\n";
+        let v = parse_wifi_list(t);
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[1], SeenAp { signal: 82, chan: "2".into(), in_use: true, bssid: "AA:BB:CC:DD:EE:02".into(), ssid: "Home".into() });
+        assert_eq!(v[2].ssid, "Other: net");
+    }
 }
