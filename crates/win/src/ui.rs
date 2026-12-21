@@ -36,6 +36,9 @@ const ID_QUIT: usize = 19;
 const ID_RECEIVER_ANY: usize = 200;
 const ID_RECEIVER_FIRST: usize = 201;
 const ID_RECEIVER_LAST: usize = 232;
+/// Compression choice: automatic, always, never (`codec::Mode` order).
+const ID_COMPRESS_FIRST: usize = 240;
+const ID_COMPRESS_LAST: usize = 242;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IconColor {
@@ -254,6 +257,15 @@ fn status_text(app: &App) -> String {
             t += "\r\n";
             if s.server_build >= 29 {
                 t += &format!("Gigue réseau      : {}\r\n", ms(s.jitter_us));
+            }
+            let mode = app.link.compress_mode.load(Ordering::Relaxed);
+            let why = ["automatique", "toujours", "jamais"][(mode as usize).min(2)];
+            if app.link.compress.load(Ordering::Relaxed) {
+                t += &format!("Compression       : oui ({why}), 1 paquet par 10 ms, environ +10 ms\r\n");
+            } else if s.server_build != 0 && s.server_build < audiorelay_core::codec::SINCE_BUILD {
+                t += &format!("Compression       : impossible, récepteur trop ancien (build {}). Mets-le à jour.\r\n", s.server_build);
+            } else {
+                t += &format!("Compression       : non ({why})\r\n");
             }
         }
         Some(_) => t += "Latence           : en attente d'audio et de synchronisation d'horloge…\r\n\r\n",
@@ -534,6 +546,15 @@ fn show_menu(hwnd: HWND) {
             let _ = AppendMenuW(m, MF_POPUP, sub.0 as usize, PCWSTR(t.as_ptr()));
             with_ctx(|c| c.menu_receivers = seen.iter().map(|f| f.name.clone()).collect());
         }
+        if let Ok(sub) = CreatePopupMenu() {
+            let mode = app.link.compress_mode.load(Ordering::Relaxed) as usize;
+            for (i, text) in ["Automatique (quand le Wi-Fi du récepteur est faible)", "Toujours", "Jamais"].iter().enumerate() {
+                let t = wide(text);
+                let _ = AppendMenuW(sub, MF_STRING | if i == mode { MF_CHECKED } else { MF_UNCHECKED }, ID_COMPRESS_FIRST + i, PCWSTR(t.as_ptr()));
+            }
+            let t = wide("Compression du son");
+            let _ = AppendMenuW(m, MF_POPUP, sub.0 as usize, PCWSTR(t.as_ptr()));
+        }
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
         add(MF_STRING, ID_SETUP_HELP, "Aide : réglages Windows et Discord");
         add(MF_STRING, ID_RENAME, "Reconfigurer (câbles et Windows)");
@@ -591,6 +612,18 @@ fn on_command(hwnd: HWND, id: usize) {
                 c.app.discovery.set_preferred(name);
                 // Leave the current one and connect to the choice.
                 c.app.link.reconnect.store(true, Ordering::Relaxed);
+                refresh(c);
+            });
+        }
+        ID_COMPRESS_FIRST..=ID_COMPRESS_LAST => {
+            with_ctx(|c| {
+                let mode = audiorelay_core::codec::Mode::from_u8((id - ID_COMPRESS_FIRST) as u8);
+                let mut s = c.app.settings.lock().unwrap();
+                s.cfg.set("compression", mode.as_config());
+                s.save();
+                drop(s);
+                crate::util::log(&format!("Compression choice: {}", mode.as_config()));
+                c.app.link.compress_mode.store(mode as u8, Ordering::Relaxed);
                 refresh(c);
             });
         }

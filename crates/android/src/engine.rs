@@ -153,6 +153,7 @@ struct Source {
     session: u32,
     name: String,
     jb: JitterBuffer,
+    unpacker: audiorelay_core::codec::Unpacker,
     latency: LatencyWindow,
     one_way: LatencyWindow,
     packetize: Avg,
@@ -218,6 +219,7 @@ impl Renderer {
                 session: 0,
                 name: String::with_capacity(64),
                 jb: JitterBuffer::new(JitterConfig { coverage_permille: shared.config.coverage_permille, ..JitterConfig::new(proto::UPSTREAM_CHANNELS, fpp, rate, jmin) }),
+                unpacker: audiorelay_core::codec::Unpacker::upstream(),
                 latency: LatencyWindow::new(),
                 one_way: LatencyWindow::new(),
                 packetize: Avg::default(),
@@ -321,7 +323,7 @@ impl Renderer {
             let Ok((h, payload)) = proto::read_audio(&mut r) else { return };
             let i = d.tag as usize;
             let s = &mut sources[i];
-            if !s.active || h.channels as usize != proto::UPSTREAM_CHANNELS || h.frames as usize != fpp {
+            if !s.active {
                 return;
             }
             let c = &shared.net.clients[i];
@@ -330,7 +332,10 @@ impl Renderer {
                 let one_way = (d.arrival as i64 - off) - (h.capture_ts as i64 + h.send_offset_us as i64);
                 s.one_way.add(one_way.max(0) as u32);
             }
-            s.jb.insert(h.seq, PacketMeta { capture_ts: h.capture_ts, send_offset_us: h.send_offset_us, arrival: d.arrival }, payload);
+            let jb = &mut s.jb;
+            s.unpacker.unpack(&h, payload, fpp, |p| {
+                jb.insert(p.seq, PacketMeta { capture_ts: p.capture_ts, send_offset_us: p.send_offset_us, arrival: d.arrival }, p.payload);
+            });
         });
 
         // 3. When will the first frame of this period be heard?

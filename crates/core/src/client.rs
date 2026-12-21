@@ -64,6 +64,9 @@ pub struct Link {
     /// Set to drop the connection and look for the receiver again (the
     /// user chose another one).
     pub reconnect: AtomicBool,
+    /// Compression choice (`codec::Mode`) and what is in use right now.
+    pub compress_mode: std::sync::atomic::AtomicU8,
+    pub compress: AtomicBool,
     /// Windows capture latency estimate (µs), reported to the Pi.
     pub capture_us: AtomicU32,
     /// Clock offset receiver − PC (µs) and whether it is known, for
@@ -94,6 +97,8 @@ impl Link {
             key_generation: AtomicU32::new(0),
             paused: AtomicBool::new(false),
             reconnect: AtomicBool::new(false),
+            compress_mode: std::sync::atomic::AtomicU8::new(0),
+            compress: AtomicBool::new(false),
             capture_us: AtomicU32::new(0),
             offset_us: std::sync::atomic::AtomicI64::new(0),
             offset_valid: AtomicBool::new(false),
@@ -121,6 +126,16 @@ impl Link {
             return false;
         }
         let n = proto::write_audio(buf, Kind::Audio, self.session.load(Ordering::Acquire), h, samples);
+        self.sock.send_to(&buf[..n], dest).is_ok()
+    }
+
+    /// Sends one upstream packet whose payload is already encoded.
+    pub fn send_audio_raw(&self, buf: &mut [u8], h: &AudioHeader, payload: &[u8]) -> bool {
+        let Some(dest) = unpack(self.dest.load(Ordering::Acquire)) else { return false };
+        if self.paused.load(Ordering::Relaxed) {
+            return false;
+        }
+        let n = proto::write_audio_raw(buf, Kind::Audio, self.session.load(Ordering::Acquire), h, payload);
         self.sock.send_to(&buf[..n], dest).is_ok()
     }
 

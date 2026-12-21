@@ -6,6 +6,7 @@ use crate::settings::{self, Settings};
 use crate::ui;
 use crate::util::{log, now_us, wide};
 use audiorelay_core::client::{self, ClientConfig, Handler, Link, State};
+use audiorelay_core::codec::{self, Adaptive, Mode};
 use audiorelay_core::discovery::{self, Discovery};
 use audiorelay_core::proto::{self, AudioHeader, Stats};
 use audiorelay_core::spsc;
@@ -148,6 +149,7 @@ impl App {
 struct NetHandler {
     app: Arc<App>,
     mic: spsc::Producer,
+    adaptive: Adaptive,
 }
 
 impl Handler for NetHandler {
@@ -173,6 +175,19 @@ impl Handler for NetHandler {
     }
 
     fn on_stats(&mut self, s: Stats) {
+        // Compress when the receiver's link is weak (or when asked to).
+        let link = &self.app.link;
+        let able = s.server_build >= codec::SINCE_BUILD || s.server_build == 0;
+        let weak = self.adaptive.update(&s, now_us());
+        let on = able
+            && match Mode::from_u8(link.compress_mode.load(Ordering::Relaxed)) {
+                Mode::Always => true,
+                Mode::Never => false,
+                Mode::Auto => weak,
+            };
+        if link.compress.swap(on, Ordering::Relaxed) != on {
+            log(&format!("Compression {} (signal {} dBm, jitter {} ms, lost {}, late {})", if on { "on" } else { "off" }, s.wifi_dbm, s.jitter_us / 1000, s.packets_lost, s.packets_late));
+        }
         let mut u = self.app.ui.lock().unwrap();
         u.stats = Some(s);
         u.stats_at = now_us();
@@ -187,6 +202,8 @@ impl Handler for NetHandler {
         u.state = Some(s.clone());
         if !s.is_connected() {
             u.stats = None;
+            self.adaptive.reset();
+            self.app.link.compress.store(false, Ordering::Relaxed);
         }
     }
 }
@@ -305,6 +322,7 @@ pub fn main() {
         }
     };
     let link = Link::new(sock.try_clone().expect("socket clone"), settings.key());
+    link.compress_mode.store(Mode::from_config(settings.cfg.get("compression")) as u8, Ordering::Relaxed);
     let stop = Arc::new(AtomicBool::new(false));
     let audio = Arc::new(audio::Shared {
         link: link.clone(),
@@ -348,7 +366,7 @@ pub fn main() {
                 let disc = discovery;
                 let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
                 let cfg = ClientConfig { client_id, name: host, manual };
-                let mut h = NetHandler { app: app2.clone(), mic: mic_tx };
+                let mut h = NetHandler { app: app2.clone(), mic: mic_tx, adaptive: Adaptive::default() };
                 let app3 = app2.clone();
                 client::run(
                     link,

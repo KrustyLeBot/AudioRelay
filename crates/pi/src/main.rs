@@ -37,6 +37,7 @@ Usage : audiorelay <commande>
   run         lance le service au premier plan (utilisé par systemd)
               --null-audio : sans carte son (test)
   fakepc      client de test : --server <ip[:port]> --password <mdp> --seconds <n>
+              --compressed : envoie le son compressé (comme en Wi-Fi faible)
 ";
 
 #[cfg(target_os = "linux")]
@@ -120,6 +121,7 @@ fn main() {
             password: opt("--password").unwrap_or_default(),
             seconds: opt("--seconds").and_then(|s| s.parse().ok()).unwrap_or(10),
             json: flag("--quiet"),
+            compressed: flag("--compressed"),
         }),
         "version" | "--version" | "-V" => {
             println!("audiorelay {} ({}, protocole {})", audiorelay_core::version_string(), install::ASSET, audiorelay_core::proto::PROTOCOL_VERSION);

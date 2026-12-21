@@ -16,6 +16,7 @@ use crate::alsa::{self, Direction, Pcm, XferError};
 use crate::cards::{self, Headset};
 use crate::sysinfo;
 use audiorelay_core::auth::Key;
+use audiorelay_core::codec::{self, Encoder, Unpacker};
 use audiorelay_core::server::{net_thread, NetEvent, NetSettings, NetShared, MAX_CLIENTS};
 use audiorelay_core::jitter::{JitterBuffer, JitterConfig, PacketMeta};
 use audiorelay_core::mix::Limiter;
@@ -192,6 +193,7 @@ struct Source {
     session: u32,
     name: String,
     jb: JitterBuffer,
+    unpacker: Unpacker,
     latency: LatencyWindow,
     one_way: LatencyWindow,
     packetize: Avg,
@@ -233,6 +235,7 @@ pub fn audio_thread(
             session: 0,
             name: String::with_capacity(64),
             jb: JitterBuffer::new(JitterConfig::new(proto::UPSTREAM_CHANNELS, fpp, rate, params.jitter_min_us)),
+            unpacker: Unpacker::upstream(),
             latency: LatencyWindow::new(),
             one_way: LatencyWindow::new(),
             packetize: Avg::default(),
@@ -277,6 +280,14 @@ pub fn audio_thread(
     let mut mic_fill = 0usize;
     let mut mic_seq: u32 = 0;
     let mut mic_frames_per_packet = fpp;
+    // Compressed microphone, used while a PC sends compressed sound (the
+    // PC does that when this side's Wi-Fi is weak).
+    let mut mic_enc: Option<Encoder> = None;
+    let mut mic_group: Vec<i16> = Vec::with_capacity(codec::MAX_FRAMES);
+    let mut mic_group_ts = 0u64;
+    let mut compressed_at: Option<u64> = None;
+    let mut mic_compressed = false;
+    let mut mic_coded = [0u8; 600];
     let mut mic_rate = rate;
     let mut last_report = now_us();
     let mut stats_buf = proto::Stats::default();
@@ -299,7 +310,10 @@ pub fn audio_thread(
                     if let Some(m) = &d.mic {
                         mic_rate = m.rate;
                         mic_frames_per_packet = (m.rate as usize * fpp / rate as usize).clamp(8, 1024);
+                        let group_us = mic_frames_per_packet as u64 * 4 * 1_000_000 / m.rate.max(1) as u64;
+                        mic_enc = if group_us == codec::PACKET_US as u64 { Encoder::new(m.rate, 1, codec::MIC_BITRATE) } else { None };
                     }
+                    mic_group.clear();
                     mic_fill = 0;
                     // Queue the fill target of silence so the streams start.
                     d.game.prefill();
@@ -379,8 +393,11 @@ pub fn audio_thread(
             let Ok((_, mut r)) = proto::read_header(&d.data[..d.len]) else { return };
             let Ok((h, payload)) = proto::read_audio(&mut r) else { return };
             let s = &mut sources[d.tag as usize];
-            if !s.active || h.channels as usize != proto::UPSTREAM_CHANNELS || h.frames as usize != fpp {
+            if !s.active {
                 return;
+            }
+            if h.codec == proto::Codec::Opus as u8 {
+                compressed_at = Some(d.arrival);
             }
             if shared.net.clients[d.tag as usize].offset_valid.load(Ordering::Relaxed) {
                 let off = shared.net.clients[d.tag as usize].offset_us.load(Ordering::Relaxed);
@@ -388,8 +405,11 @@ pub fn audio_thread(
                 let one_way = arrival_pc - (h.capture_ts as i64 + h.send_offset_us as i64);
                 s.one_way.add(one_way.max(0) as u32);
             }
-            let meta = PacketMeta { capture_ts: h.capture_ts, send_offset_us: h.send_offset_us, arrival: d.arrival };
-            s.jb.insert(h.seq, meta, payload);
+            let jb = &mut s.jb;
+            s.unpacker.unpack(&h, payload, fpp, |p| {
+                let meta = PacketMeta { capture_ts: p.capture_ts, send_offset_us: p.send_offset_us, arrival: d.arrival };
+                jb.insert(p.seq, meta, p.payload);
+            });
         });
 
         // 4. Mix every active source.
@@ -549,6 +569,46 @@ pub fn audio_thread(
                             if mic_fill == mic_frames_per_packet {
                                 let pending = m.delay().unwrap_or(0).max(0) as u64;
                                 let age = (pending + mic_fill as u64) * 1_000_000 / mic_rate as u64;
+                                let now_m = now_us();
+                                let want = mic_enc.is_some() && compressed_at.is_some_and(|t| now_m.saturating_sub(t) < 1_000_000);
+                                if want != mic_compressed {
+                                    mic_compressed = want;
+                                    mic_group.clear();
+                                    if let Some(e) = mic_enc.as_mut() {
+                                        e.reset();
+                                    }
+                                    log(if want { "Microphone: compressed (the PC asked for it: weak link)" } else { "Microphone: not compressed any more" });
+                                }
+                                if let (true, Some(enc)) = (mic_compressed, mic_enc.as_mut()) {
+                                    // One packet per 10 ms instead of four.
+                                    if mic_group.is_empty() {
+                                        mic_group_ts = now_m.saturating_sub(age);
+                                    }
+                                    mic_group.extend_from_slice(&mic_pkt[..mic_fill]);
+                                    mic_fill = 0;
+                                    if mic_group.len() >= mic_frames_per_packet * 4 {
+                                        if let Some(len) = enc.append(&mic_group, &mut mic_coded, 0) {
+                                            let h = proto::AudioHeader {
+                                                seq: mic_seq,
+                                                capture_ts: mic_group_ts,
+                                                send_offset_us: now_us().saturating_sub(mic_group_ts).min(i16::MAX as u64) as i16,
+                                                codec: proto::Codec::Opus as u8,
+                                                channels: 1,
+                                                frames: mic_group.len() as u16,
+                                                sample_rate: mic_rate,
+                                            };
+                                            mic_seq = mic_seq.wrapping_add(1);
+                                            for s in sources.iter().filter(|s| s.active) {
+                                                if let Some(a) = s.addr {
+                                                    let n = proto::write_audio_raw(&mut out, Kind::Mic, s.session, &h, &mic_coded[..len]);
+                                                    send_nowait(&sock, &out[..n], a);
+                                                }
+                                            }
+                                        }
+                                        mic_group.clear();
+                                    }
+                                    continue;
+                                }
                                 let h = proto::AudioHeader {
                                     seq: mic_seq,
                                     capture_ts: now_us().saturating_sub(age),

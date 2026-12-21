@@ -3,6 +3,7 @@
 use crate::devices;
 use crate::util::{log, now_us, wide};
 use audiorelay_core::client::Link;
+use audiorelay_core::codec;
 use audiorelay_core::jitter::{JitterBuffer, JitterConfig, PacketMeta};
 use audiorelay_core::proto::{self, AudioHeader};
 use audiorelay_core::spsc;
@@ -707,6 +708,14 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
     let mut seq: u32 = 0;
     let mut local_seq: u32 = 0;
     let mut sent: u64 = 0;
+    // Compressed sending (weak Wi-Fi on the receiver): one packet per 10 ms.
+    let mut enc = codec::Encoder::new(RATE, 2, codec::GAME_BITRATE).zip(codec::Encoder::new(RATE, 1, codec::CHAT_BITRATE));
+    let mut group_game: Vec<i16> = Vec::with_capacity(codec::MAX_FRAMES * 2);
+    let mut group_chat: Vec<i16> = Vec::with_capacity(codec::MAX_FRAMES);
+    let mut group_head = (0u32, 0u64);
+    let mut coded = [0u8; 1200];
+    let mut compressing = false;
+    let mut sent_told: u64 = 0;
 
     while !sh.stop.load(Ordering::Relaxed) {
         let gen = sh.device_gen.load(Ordering::Relaxed);
@@ -1009,12 +1018,54 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
                         local.commit();
                         local_seq = local_seq.wrapping_add(1);
                     }
-                } else if sh.link.send_audio(&mut buf, &h, &pkt[..fpp * 3]) {
-                    seq = seq.wrapping_add(1);
-                    sent += 1;
+                } else {
+                    let want = enc.is_some() && codec::MAX_FRAMES % fpp == 0 && sh.link.compress.load(Ordering::Relaxed);
+                    if want != compressing {
+                        compressing = want;
+                        group_game.clear();
+                        group_chat.clear();
+                        if let Some((g, c)) = enc.as_mut() {
+                            g.reset();
+                            c.reset();
+                        }
+                    }
+                    if let (true, Some((eg, ec))) = (compressing, enc.as_mut()) {
+                        if group_chat.is_empty() {
+                            group_head = (seq, ts);
+                        }
+                        for f in 0..fpp {
+                            group_game.push(pkt[3 * f]);
+                            group_game.push(pkt[3 * f + 1]);
+                            group_chat.push(pkt[3 * f + 2]);
+                        }
+                        // The sequence number counts 2.5 ms slots either way.
+                        seq = seq.wrapping_add(1);
+                        if group_chat.len() >= codec::MAX_FRAMES {
+                            let end = eg.append(&group_game, &mut coded, 0).and_then(|at| ec.append(&group_chat, &mut coded, at));
+                            if let Some(end) = end {
+                                let h = AudioHeader {
+                                    seq: group_head.0,
+                                    capture_ts: group_head.1,
+                                    send_offset_us: (now_us() as i64 - group_head.1 as i64).clamp(i16::MIN as i64, i16::MAX as i64) as i16,
+                                    codec: proto::Codec::Opus as u8,
+                                    frames: group_chat.len() as u16,
+                                    ..h
+                                };
+                                if sh.link.send_audio_raw(&mut buf, &h, &coded[..end]) {
+                                    sent += (group_chat.len() / fpp) as u64;
+                                }
+                            }
+                            group_game.clear();
+                            group_chat.clear();
+                        }
+                    } else if sh.link.send_audio(&mut buf, &h, &pkt[..fpp * 3]) {
+                        seq = seq.wrapping_add(1);
+                        sent += 1;
+                    }
                 }
             }
-            if sent % 400 == 0 {
+            if sent.wrapping_sub(sent_told) >= 400 {
+                sent_told = sent;
                 if let Ok(mut st) = sh.status.try_lock() {
                     st.packets_sent = sent;
                 }
@@ -1201,6 +1252,7 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer, mut local: spsc::C
         let target = (out.period_frames + rate * 4 / 1000).min(out.buffer_frames);
         let (mut mic_lat_sum, mut mic_lat_n) = (0i64, 0i64);
         let mut was_local = sh.local_active.load(Ordering::Relaxed);
+        let mut mic_unpacker = codec::Unpacker::mic();
         let err: Option<windows::core::Error> = loop {
             if sh.stop.load(Ordering::Relaxed) || sh.device_gen.load(Ordering::Relaxed) != gen {
                 break None;
@@ -1220,7 +1272,7 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer, mut local: spsc::C
             src.drain(|d| {
                 let Ok((_, mut r)) = proto::read_header(&d.data[..d.len]) else { return };
                 let Ok((h, payload)) = proto::read_audio(&mut r) else { return };
-                if h.channels != 1 {
+                if h.channels != 1 || (h.codec != proto::Codec::Pcm16 as u8 && !codec::rate_supported(h.sample_rate)) {
                     return;
                 }
                 if h.sample_rate != rate {
@@ -1235,8 +1287,11 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer, mut local: spsc::C
                     // cover 99.9 % of the packets instead of 99 %.
                     jb = Some(JitterBuffer::new(JitterConfig { coverage_permille: 999, ..JitterConfig::new(1, h.frames as usize, h.sample_rate, min_us) }));
                 }
-                let meta = PacketMeta { capture_ts: h.capture_ts, send_offset_us: h.send_offset_us, arrival: d.arrival };
-                jb.as_mut().unwrap().insert(h.seq, meta, payload);
+                let jb = jb.as_mut().unwrap();
+                mic_unpacker.unpack(&h, payload, h.frames as usize, |p| {
+                    let meta = PacketMeta { capture_ts: p.capture_ts, send_offset_us: p.send_offset_us, arrival: d.arrival };
+                    jb.insert(p.seq, meta, p.payload);
+                });
             });
             if reopen {
                 jb = None;

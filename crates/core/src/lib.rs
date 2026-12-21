@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod client;
 pub mod clock;
+pub mod codec;
 pub mod config;
 pub mod discovery;
 pub mod jitter;

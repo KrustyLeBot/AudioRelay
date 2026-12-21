@@ -5,6 +5,7 @@
 
 use crate::server::now_us;
 use audiorelay_core::auth;
+use audiorelay_core::codec;
 use audiorelay_core::client::{self, ClientConfig, Handler, Link, State};
 use audiorelay_core::discovery::{self, Discovery};
 use audiorelay_core::proto::{self, AudioHeader, Stats};
@@ -18,6 +19,8 @@ pub struct Options {
     pub password: String,
     pub seconds: u64,
     pub json: bool,
+    /// Send compressed sound, as the Windows app does on a weak link.
+    pub compressed: bool,
 }
 
 #[derive(Default)]
@@ -73,6 +76,7 @@ pub fn run(o: Options) -> std::io::Result<()> {
     let sender = {
         let link = link.clone();
         let stop = stop.clone();
+        let compressed = o.compressed;
         std::thread::spawn(move || {
             crate::server::set_realtime(60);
             let mut buf = [0u8; proto::MAX_PACKET];
@@ -80,6 +84,8 @@ pub fn run(o: Options) -> std::io::Result<()> {
             let mut seq = 0u32;
             let mut phase = 0u64;
             let mut next = now_us();
+            let mut enc = codec::Encoder::new(proto::SAMPLE_RATE, 2, codec::GAME_BITRATE).zip(codec::Encoder::new(proto::SAMPLE_RATE, 1, codec::CHAT_BITRATE));
+            let mut coded = [0u8; 1200];
             while !stop.load(Ordering::Relaxed) {
                 let fpp = link.frames_per_packet();
                 if fpp == 0 {
@@ -87,6 +93,10 @@ pub fn run(o: Options) -> std::io::Result<()> {
                     next = now_us();
                     continue;
                 }
+                // Compressed: 10 ms at once, numbered in packets of `fpp`.
+                let slots = if compressed && codec::MAX_FRAMES % fpp == 0 { codec::MAX_FRAMES / fpp } else { 1 };
+                let slot = fpp;
+                let fpp = fpp * slots;
                 let dur = fpp as u64 * 1_000_000 / proto::SAMPLE_RATE as u64;
                 // The packet's frames "exist" once its duration has elapsed.
                 let capture_ts = next;
@@ -114,7 +124,14 @@ pub fn run(o: Options) -> std::io::Result<()> {
                     frames: fpp as u16,
                     sample_rate: proto::SAMPLE_RATE,
                 };
-                if link.send_audio(&mut buf, &h, &samples[..fpp * 3]) {
+                if let (true, Some((eg, ec))) = (slots > 1, enc.as_mut()) {
+                    let game: Vec<i16> = (0..fpp).flat_map(|f| [samples[3 * f], samples[3 * f + 1]]).collect();
+                    let chat: Vec<i16> = (0..fpp).map(|f| samples[3 * f + 2]).collect();
+                    let end = eg.append(&game, &mut coded, 0).and_then(|at| ec.append(&chat, &mut coded, at)).unwrap_or(0);
+                    let h = AudioHeader { codec: proto::Codec::Opus as u8, ..h };
+                    link.send_audio_raw(&mut buf, &h, &coded[..end]);
+                    seq = seq.wrapping_add((fpp / slot) as u32);
+                } else if link.send_audio(&mut buf, &h, &samples[..fpp * 3]) {
                     seq = seq.wrapping_add(1);
                 }
             }

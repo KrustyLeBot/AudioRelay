@@ -8,3 +8,5 @@ description = "Shared protocol, jitter buffer and clock sync for AudioRelay"
 [dependencies]
 sha2 = { version = "0.10", default-features = false }
 mdns-sd = "0.23"
+# libopus transpiled to Rust: no C compiler needed for any target.
+unsafe-libopus = "0.2.0"

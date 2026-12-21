@@ -80,9 +80,9 @@ impl Kind {
 pub enum Codec {
     /// Signed 16-bit little-endian PCM, interleaved.
     Pcm16 = 0,
-    /// Reserved for a future low-delay Opus mode. Not implemented: the
-    /// decision is to stay lossless unless measurements show airtime issues.
-    OpusReserved = 1,
+    /// Opus streams, each prefixed by its `u16` length (see `codec`).
+    /// Used while the Wi-Fi link is weak.
+    Opus = 1,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,7 +300,23 @@ pub fn write_audio(
     end
 }
 
-/// Parses the audio header and returns it with the raw little-endian payload.
+/// Writes header + audio header + an already encoded payload.
+pub fn write_audio_raw(buf: &mut [u8], kind: Kind, session: u32, h: &AudioHeader, payload: &[u8]) -> usize {
+    let mut w = Writer::new(buf);
+    w.header(kind, session)
+        .u32(h.seq)
+        .u64(h.capture_ts)
+        .u16(h.send_offset_us as u16)
+        .u8(h.codec)
+        .u8(h.channels)
+        .u16(h.frames)
+        .u32(h.sample_rate)
+        .bytes(payload);
+    w.len()
+}
+
+/// Parses the audio header and returns it with the payload: raw
+/// little-endian samples, or the compressed streams.
 pub fn read_audio<'a>(r: &mut Reader<'a>) -> Result<(AudioHeader, &'a [u8])> {
     let h = AudioHeader {
         seq: r.u32()?,
@@ -311,7 +327,13 @@ pub fn read_audio<'a>(r: &mut Reader<'a>) -> Result<(AudioHeader, &'a [u8])> {
         frames: r.u16()?,
         sample_rate: r.u32()?,
     };
-    if h.codec != Codec::Pcm16 as u8 || h.channels == 0 || h.frames == 0 {
+    if h.channels == 0 || h.frames == 0 {
+        return Err(DecodeError::BadField);
+    }
+    if h.codec == Codec::Opus as u8 {
+        return Ok((h, r.rest()));
+    }
+    if h.codec != Codec::Pcm16 as u8 {
         return Err(DecodeError::BadField);
     }
     let need = h.frames as usize * h.channels as usize * 2;
