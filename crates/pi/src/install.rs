@@ -79,37 +79,52 @@ Nice=5
 WantedBy=multi-user.target
 ";
 
-/// Signal under which a scan is asked for, and how often.
-const ROAM_BELOW_DBM: i16 = -62;
-const ROAM_EVERY_S: u64 = 12;
+/// Signal under which the helper looks for a better access point, how
+/// often, and how much better (dB) one must be.
+const ROAM_BELOW_DBM: i32 = -60;
+const ROAM_EVERY_S: u64 = 4;
+const ROAM_GAIN_DB: i32 = 10;
+/// A move is not followed by another one before this long.
+const ROAM_REST_S: u64 = 15;
+
+#[derive(Debug, Clone, PartialEq)]
+struct SeenAp {
+    bssid: String,
+    ssid: String,
+    freq: u32,
+    dbm: i32,
+    age_ms: u64,
+    associated: bool,
+}
+
+/// Parses `iw dev <iface> scan dump`.
+fn parse_scan_dump(text: &str) -> Vec<SeenAp> {
+    let mut v: Vec<SeenAp> = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("BSS ") {
+            let bssid = rest.chars().take(17).collect::<String>().to_lowercase();
+            v.push(SeenAp { bssid, ssid: String::new(), freq: 0, dbm: -200, age_ms: u64::MAX, associated: rest.contains("associated") });
+            continue;
+        }
+        let Some(ap) = v.last_mut() else { continue };
+        let t = line.trim();
+        if let Some(x) = t.strip_prefix("freq: ") {
+            ap.freq = x.split('.').next().and_then(|n| n.trim().parse().ok()).unwrap_or(0);
+        } else if let Some(x) = t.strip_prefix("signal: ") {
+            ap.dbm = x.split_whitespace().next().and_then(|n| n.parse::<f32>().ok()).map(|f| f as i32).unwrap_or(-200);
+        } else if let Some(x) = t.strip_prefix("last seen: ") {
+            ap.age_ms = x.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(u64::MAX);
+        } else if let Some(x) = t.strip_prefix("SSID: ") {
+            ap.ssid = x.to_string();
+        }
+    }
+    v
+}
 
 fn current_ap(iface: &str) -> Option<String> {
     let out = Command::new("iw").args(["dev", iface, "link"]).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     text.lines().find_map(|l| l.trim().strip_prefix("Connected to ")).and_then(|r| r.split_whitespace().next()).map(|s| s.to_string())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SeenAp {
-    signal: u32,
-    chan: String,
-    in_use: bool,
-    bssid: String,
-    ssid: String,
-}
-
-/// Parses `nmcli -t -e no -f SIGNAL,CHAN,IN-USE,BSSID,SSID device wifi list`
-/// (the BSSID holds five colons, the SSID comes last and may hold more).
-fn parse_wifi_list(text: &str) -> Vec<SeenAp> {
-    text.lines()
-        .filter_map(|l| {
-            let f: Vec<&str> = l.split(':').collect();
-            if f.len() < 10 {
-                return None;
-            }
-            Some(SeenAp { signal: f[0].trim().parse().ok()?, chan: f[1].trim().to_string(), in_use: f[2].contains('*'), bssid: f[3..9].join(":"), ssid: f[9..].join(":") })
-        })
-        .collect()
 }
 
 /// Asks wpa_supplicant (over D-Bus, as NetworkManager does) to move to
@@ -131,69 +146,75 @@ fn ask_roam(iface: &str, bssid: &str) -> Result<(), String> {
 
 /// `audiorelay roam`: on a mesh (several access points, one name) Linux
 /// stays on the first access point until its signal is very bad, and the
-/// sound breaks long before. A scan lets the system see the closer access
-/// points and move to the best one, so one is asked for whenever the
-/// signal is weak. Nothing happens while the signal is good: a scan costs
-/// a short gap in the sound.
+/// sound breaks long before.
+///
+/// While the signal is weak the helper scans the current channel only
+/// (mesh access points usually share it; such a scan does not leave the
+/// channel, so the sound goes on), reads the fresh signal of every access
+/// point of the same network and asks for a move when one is clearly
+/// better. Once a minute, if that found nothing, it asks NetworkManager
+/// for a full scan (a short gap in the sound) in case the other access
+/// points are on other channels.
 pub fn roam_watch() -> io::Result<()> {
-    let mut last_scan: Option<std::time::Instant> = None;
-    let mut ap = String::new();
-    let mut no_nmcli = false;
+    use std::time::{Duration, Instant};
+    let mut last_look: Option<Instant> = None;
+    let mut last_full: Option<Instant> = None;
+    let mut last_move: Option<Instant> = None;
+    let mut last_report: Option<Instant> = None;
     loop {
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        std::thread::sleep(Duration::from_secs(1));
         let Some(iface) = crate::sysinfo::wireless_ifaces().into_iter().next() else { continue };
         let li = crate::sysinfo::link_info();
-        if li.link != audiorelay_core::proto::LINK_WIFI || li.dbm == 0 {
+        if li.link != audiorelay_core::proto::LINK_WIFI || li.dbm == 0 || li.dbm as i32 >= ROAM_BELOW_DBM {
             continue;
         }
-        if let Some(now_ap) = current_ap(&iface) {
-            if now_ap != ap {
-                if !ap.is_empty() {
-                    log(&format!("Wi-Fi: moved from access point {ap} to {now_ap}, signal now {} dBm", li.dbm));
+        if last_look.is_some_and(|t| t.elapsed().as_secs() < ROAM_EVERY_S) || last_move.is_some_and(|t| t.elapsed().as_secs() < ROAM_REST_S) {
+            continue;
+        }
+        last_look = Some(Instant::now());
+        let dump = || Command::new("iw").args(["dev", &iface, "scan", "dump"]).output().map(|o| parse_scan_dump(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default();
+        let Some(cur) = dump().into_iter().find(|a| a.associated) else { continue };
+        // Current channel only: the radio stays where the sound is.
+        let _ = quiet("iw", &["dev", &iface, "scan", "trigger", "freq", &cur.freq.to_string()]);
+        std::thread::sleep(Duration::from_millis(1200));
+        let seen = dump();
+        let Some(cur) = seen.iter().find(|a| a.associated).cloned() else { continue };
+        let mut others: Vec<&SeenAp> = seen.iter().filter(|a| !a.associated && a.ssid == cur.ssid && a.age_ms < 5_000).collect();
+        others.sort_by(|a, b| b.dbm.cmp(&a.dbm));
+        let best = others.first().copied();
+        let report = last_report.is_none_or(|t| t.elapsed().as_secs() >= 20);
+        match best.filter(|b| b.dbm >= cur.dbm + ROAM_GAIN_DB) {
+            Some(b) => {
+                match ask_roam(&iface, &b.bssid) {
+                    Ok(()) => {
+                        std::thread::sleep(Duration::from_millis(1500));
+                        let now_ap = current_ap(&iface).unwrap_or_default();
+                        let moved = now_ap.eq_ignore_ascii_case(&b.bssid);
+                        log(&format!(
+                            "Wi-Fi: {} dBm on {}, {} dBm seen on {}: move asked, {}",
+                            cur.dbm,
+                            cur.bssid,
+                            b.dbm,
+                            b.bssid,
+                            if moved { "done".to_string() } else { format!("but now on {now_ap}") }
+                        ));
+                    }
+                    Err(e) => log(&format!("Wi-Fi: {} dBm on {}, {} dBm seen on {}: move refused ({e})", cur.dbm, cur.bssid, b.dbm, b.bssid)),
                 }
-                ap = now_ap;
+                last_move = Some(Instant::now());
+                last_report = Some(Instant::now());
             }
-        }
-        if li.dbm >= ROAM_BELOW_DBM || last_scan.is_some_and(|t| t.elapsed().as_secs() < ROAM_EVERY_S) {
-            continue;
-        }
-        last_scan = Some(std::time::Instant::now());
-        let ok = quiet("nmcli", &["device", "wifi", "rescan", "ifname", &iface]);
-        if !ok {
-            if !no_nmcli {
-                no_nmcli = true;
-                log("Wi-Fi weak but the scan was refused (nmcli missing or busy); will keep trying quietly");
-            }
-            continue;
-        }
-        // Let the scan finish, then look at what it found.
-        std::thread::sleep(std::time::Duration::from_secs(4));
-        let out = Command::new("nmcli").args(["-t", "-e", "no", "-f", "SIGNAL,CHAN,IN-USE,BSSID,SSID", "device", "wifi", "list", "ifname", &iface, "--rescan", "no"]).output();
-        let seen = out.map(|o| parse_wifi_list(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default();
-        let Some(cur) = seen.iter().find(|a| a.in_use).cloned() else {
-            log(&format!("Wi-Fi weak ({} dBm on {ap}): scan done, but the current access point is not in the list ({} seen)", li.dbm, seen.len()));
-            continue;
-        };
-        let mut same: Vec<&SeenAp> = seen.iter().filter(|a| a.ssid == cur.ssid && !a.in_use).collect();
-        same.sort_by(|a, b| b.signal.cmp(&a.signal));
-        let list = same.iter().map(|a| format!("{} {} % ch {}", a.bssid, a.signal, a.chan)).collect::<Vec<_>>().join(", ");
-        log(&format!(
-            "Wi-Fi weak ({} dBm, {} % on {} ch {}): other access points of the same network: {}",
-            li.dbm,
-            cur.signal,
-            cur.bssid,
-            cur.chan,
-            if list.is_empty() { "none seen".into() } else { list }
-        ));
-        // Clearly better (12 points of signal, about 6 dB): go there. The
-        // system rarely does it by itself before the signal is very bad.
-        if let Some(best) = same.first().filter(|b| b.signal >= cur.signal + 12) {
-            if current_ap(&iface).is_some_and(|a| !a.eq_ignore_ascii_case(&cur.bssid)) {
-                continue; // it moved by itself meanwhile
-            }
-            match ask_roam(&iface, &best.bssid) {
-                Ok(()) => log(&format!("Wi-Fi: asked to move to {} ({} % instead of {} %)", best.bssid, best.signal, cur.signal)),
-                Err(e) => log(&format!("Wi-Fi: could not ask to move to {}: {e}", best.bssid)),
+            None => {
+                if report {
+                    last_report = Some(Instant::now());
+                    let list = others.iter().take(6).map(|a| format!("{} {} dBm", a.bssid, a.dbm)).collect::<Vec<_>>().join(", ");
+                    log(&format!("Wi-Fi weak ({} dBm on {}), nothing {ROAM_GAIN_DB} dB better on its channel: {}", cur.dbm, cur.bssid, if list.is_empty() { "no other access point seen".into() } else { list }));
+                }
+                // Other channels, rarely: this one interrupts the sound.
+                if last_full.is_none_or(|t| t.elapsed().as_secs() >= 60) {
+                    last_full = Some(Instant::now());
+                    let _ = quiet("nmcli", &["device", "wifi", "rescan", "ifname", &iface]);
+                }
             }
         }
     }
@@ -455,11 +476,11 @@ mod roam_tests {
     use super::*;
 
     #[test]
-    fn parses_the_wifi_list() {
-        let t = "45:2: :AA:BB:CC:DD:EE:01:Home\n82:2:*:AA:BB:CC:DD:EE:02:Home\n30:11: :AA:BB:CC:DD:EE:03:Other: net\n";
-        let v = parse_wifi_list(t);
-        assert_eq!(v.len(), 3);
-        assert_eq!(v[1], SeenAp { signal: 82, chan: "2".into(), in_use: true, bssid: "AA:BB:CC:DD:EE:02".into(), ssid: "Home".into() });
-        assert_eq!(v[2].ssid, "Other: net");
+    fn parses_the_scan_dump() {
+        let t = "BSS aa:bb:cc:dd:ee:01(on wlan0) -- associated\n\tlast seen: 120 ms ago\n\tfreq: 2417.0\n\tsignal: -67.00 dBm\n\tSSID: Home\nBSS AA:BB:CC:DD:EE:02(on wlan0)\n\tfreq: 2417\n\tsignal: -41.00 dBm\n\tlast seen: 800 ms ago\n\tSSID: Home\n";
+        let v = parse_scan_dump(t);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0], SeenAp { bssid: "aa:bb:cc:dd:ee:01".into(), ssid: "Home".into(), freq: 2417, dbm: -67, age_ms: 120, associated: true });
+        assert_eq!((v[1].bssid.as_str(), v[1].dbm, v[1].age_ms, v[1].associated), ("aa:bb:cc:dd:ee:02", -41, 800, false));
     }
 }

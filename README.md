@@ -218,10 +218,12 @@ journalctl -u audiorelay -f # logs
 
 On a mesh Wi-Fi (several access points with one name) Linux keeps the first
 access point until its signal is very bad. `install` therefore adds a small
-helper service, `audiorelay-roam`: when the signal drops under -62 dBm it asks
-NetworkManager for a scan every 12 s, which lets the system move to a closer
-access point. It does nothing while the signal is good (a scan is a short gap
-in the sound). Its log: `journalctl -u audiorelay-roam`.
+helper service, `audiorelay-roam`: while the signal is under -60 dBm it scans
+the current channel every few seconds (mesh access points usually share it,
+and such a scan does not interrupt the sound), and asks for a move when
+another access point of the same network is 10 dB better. Once a minute, if
+nothing was found, it asks for a full scan (a short gap in the sound). It does
+nothing while the signal is good. Its log: `journalctl -u audiorelay-roam`.
 
 
 `install` also disables Wi-Fi power saving (persistently, re-applied at every
