@@ -156,6 +156,10 @@ pub struct Pcm {
     pub rate: u32,
     pub period: u32,
     pub buffer: u32,
+    /// Playback: frames kept queued (the stream starts at this fill and the
+    /// writer is woken one period below it). The hardware buffer is larger,
+    /// so this can grow without reopening the device.
+    target: std::sync::atomic::AtomicU32,
 }
 
 #[derive(Debug)]
@@ -234,7 +238,7 @@ impl Pcm {
         blocking: bool,
     ) -> io::Result<Pcm> {
         let fd = open_fd(card, device, dir)?;
-        let pcm = Pcm { fd, dir, channels, rate, period: 0, buffer: 0 };
+        let pcm = Pcm { fd, dir, channels, rate, period: 0, buffer: 0, target: std::sync::atomic::AtomicU32::new(0) };
         pcm.configure(channels, rate, period_frames, periods, blocking)
     }
 
@@ -255,8 +259,12 @@ impl Pcm {
             ioctl(self.fd, HW_PARAMS, &mut *p as *mut HwParams as *mut c_void)?;
             Ok(p)
         };
-        // Exact request first, then progressively looser.
-        let p = try_params(period_frames, period_frames, periods, periods)
+        // Playback: a hardware buffer four times the wanted fill (room to
+        // raise the fill after underruns). Exact request first, then
+        // progressively looser.
+        let roomy = if self.dir == Direction::Playback { (periods * 4).max(12) } else { periods };
+        let p = try_params(period_frames, period_frames, roomy, roomy)
+            .or_else(|_| try_params(period_frames, period_frames, periods, periods))
             .or_else(|_| try_params(period_frames, period_frames * 4, periods, periods + 2))
             .or_else(|_| try_params(period_frames / 2, period_frames * 8, 2, 8))
             .or_else(|_| try_params(16, 8192, 2, 32))?;
@@ -265,22 +273,9 @@ impl Pcm {
         self.period = p.get(SNDRV_PCM_HW_PARAM_PERIOD_SIZE).0;
         self.buffer = p.get(SNDRV_PCM_HW_PARAM_BUFFER_SIZE).0;
 
-        // SAFETY: plain-old-data struct.
-        let mut sw: SwParams = unsafe { std::mem::zeroed() };
-        sw.tstamp_mode = 0;
-        sw.period_step = 1;
-        sw.avail_min = self.period as c_ulong;
-        sw.xfer_align = 1;
-        sw.start_threshold = match self.dir {
-            // Start as soon as one period is queued.
-            Direction::Playback => self.period as c_ulong,
-            Direction::Capture => 1,
-        };
-        sw.stop_threshold = self.buffer as c_ulong;
-        sw.silence_threshold = 0;
-        sw.silence_size = 0;
-        sw.boundary = boundary(self.buffer);
-        ioctl(self.fd, SW_PARAMS, &mut sw as *mut SwParams as *mut c_void)?;
+        let target = (periods * self.period).min(self.buffer).max(self.period.min(self.buffer));
+        self.target.store(target, std::sync::atomic::Ordering::Relaxed);
+        self.apply_sw()?;
 
         if blocking {
             unsafe {
@@ -293,6 +288,82 @@ impl Pcm {
             ioctl(self.fd, START, std::ptr::null_mut())?;
         }
         Ok(self)
+    }
+
+    /// Software parameters for the current fill target.
+    fn apply_sw(&self) -> io::Result<()> {
+        let target = self.target.load(std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: plain-old-data struct.
+        let mut sw: SwParams = unsafe { std::mem::zeroed() };
+        sw.tstamp_mode = 0;
+        sw.period_step = 1;
+        sw.xfer_align = 1;
+        match self.dir {
+            Direction::Playback => {
+                // Writable again once the fill is a period under the target.
+                sw.avail_min = (self.buffer - target + self.period).clamp(1, self.buffer) as c_ulong;
+                // Start only with the whole target queued: a USB output
+                // started on a single period underruns at once.
+                sw.start_threshold = target as c_ulong;
+            }
+            Direction::Capture => {
+                sw.avail_min = self.period as c_ulong;
+                sw.start_threshold = 1;
+            }
+        }
+        sw.stop_threshold = self.buffer as c_ulong;
+        sw.silence_threshold = 0;
+        sw.silence_size = 0;
+        sw.boundary = boundary(self.buffer);
+        ioctl(self.fd, SW_PARAMS, &mut sw as *mut SwParams as *mut c_void)
+    }
+
+    /// Playback fill target, in frames.
+    pub fn target(&self) -> u32 {
+        self.target.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Raises the playback fill target by one period, if the hardware
+    /// buffer has room. Returns the new target.
+    pub fn raise_target(&self) -> Option<u32> {
+        let t = self.target();
+        let new = (t + self.period).min(self.buffer);
+        if new == t {
+            return None;
+        }
+        self.target.store(new, std::sync::atomic::Ordering::Relaxed);
+        if self.apply_sw().is_err() {
+            self.target.store(t, std::sync::atomic::Ordering::Relaxed);
+            let _ = self.apply_sw();
+            return None;
+        }
+        Some(new)
+    }
+
+    /// Playback: queues silence up to the fill target, which starts the
+    /// stream. Call on a freshly prepared PCM.
+    pub fn prefill(&self) {
+        if self.dir != Direction::Playback {
+            return;
+        }
+        let zeros = [0i16; 1024];
+        let ch = self.channels.max(1) as usize;
+        let mut left = self.target() as usize;
+        while left > 0 {
+            let n = left.min(zeros.len() / ch);
+            let mut x = XferI { result: 0, buf: zeros.as_ptr() as *mut c_void, frames: n as c_ulong };
+            if ioctl(self.fd, WRITEI_FRAMES, &mut x as *mut XferI as *mut c_void).is_err() || x.result <= 0 {
+                return;
+            }
+            left = left.saturating_sub(x.result as usize);
+        }
+    }
+
+    /// After an underrun: prepare again and queue the target of silence.
+    pub fn recover(&self) -> io::Result<()> {
+        self.prepare()?;
+        self.prefill();
+        Ok(())
     }
 
     pub fn fd(&self) -> c_int {
@@ -322,7 +393,7 @@ impl Pcm {
             Err(e) => match e.raw_os_error() {
                 Some(libc::EAGAIN) => Err(XferError::Again),
                 Some(libc::EPIPE) | Some(libc::ESTRPIPE) => {
-                    self.prepare().map_err(XferError::Fatal)?;
+                    self.recover().map_err(XferError::Fatal)?;
                     Err(XferError::Xrun)
                 }
                 Some(libc::EINTR) => Err(XferError::Again),

@@ -257,6 +257,11 @@ pub fn audio_thread(
 
     let mut dev: Option<Box<Device>> = None;
     let mut underruns: u32 = 0;
+    // Underruns at the start of the current 10 s window: three in a window
+    // and the output keeps one more period queued.
+    let mut xrun_seen: u32 = 0;
+    let mut xrun_window = now_us();
+    let mut xrun_logged = 0u64;
     let mut mic_overruns: u32 = 0;
     let mut mic_fill = 0usize;
     let mut mic_seq: u32 = 0;
@@ -273,10 +278,11 @@ pub fn audio_thread(
             match c {
                 AudioCmd::Device(d) => {
                     log(&format!(
-                        "Headset ready: {} [{}], period {} frames, buffer {} frames",
+                        "Headset ready: {} [{}], period {} frames, queue {} frames, buffer {} frames",
                         d.headset.name,
                         d.headset.route_label(),
                         d.game.period,
+                        d.game.target(),
                         d.game.buffer
                     ));
                     if let Some(m) = &d.mic {
@@ -284,14 +290,13 @@ pub fn audio_thread(
                         mic_frames_per_packet = (m.rate as usize * fpp / rate as usize).clamp(8, 1024);
                     }
                     mic_fill = 0;
-                    // Pre-fill one period of silence so the stream starts.
-                    let n = d.game.period as usize * d.game.channels as usize;
-                    dev_out[..n].iter_mut().for_each(|s| *s = 0);
-                    let _ = d.game.write(&dev_out[..n]);
+                    // Queue the fill target of silence so the streams start.
+                    d.game.prefill();
                     if let Some(c) = &d.chat {
-                        let n = c.period as usize * c.channels as usize;
-                        let _ = c.write(&dev_out[..n]);
+                        c.prefill();
                     }
+                    xrun_seen = underruns;
+                    xrun_window = now_us();
                     shared.device_present.store(true, Ordering::Release);
                     dev = Some(d);
                 }
@@ -317,7 +322,11 @@ pub fn audio_thread(
         // 2. Wait for the clock: the Game output, or a timer without headset.
         let period = match &dev {
             Some(d) => {
-                if !wait_writable(&d.game, 100) {
+                let (ready, xrun) = wait_writable(&d.game, 100);
+                if xrun {
+                    underruns += 1;
+                }
+                if !ready {
                     // Timed out: device stalled or unplugged.
                     if d.game.delay().is_none() {
                         drop_device(&mut dev, &shared, "Game output stopped responding");
@@ -434,6 +443,29 @@ pub fn audio_thread(
                     Err(XferError::Fatal(_)) => lost_device = true,
                     Err(XferError::Xrun) => underruns += 1,
                     _ => {}
+                }
+            }
+            // Underruns that keep coming: this Pi cannot hold so short a
+            // queue. Keep one more period queued (heard as latency, not as
+            // crackles); the hardware buffer has room for it.
+            let now_x = now_us();
+            if now_x.saturating_sub(xrun_window) >= 10_000_000 {
+                xrun_window = now_x;
+                xrun_seen = underruns;
+            } else if underruns.wrapping_sub(xrun_seen) >= 3 && now_x.saturating_sub(xrun_window) >= 500_000 {
+                xrun_window = now_x;
+                xrun_seen = underruns;
+                let raised = d.game.raise_target();
+                if let Some(c) = &d.chat {
+                    c.raise_target();
+                }
+                match raised {
+                    Some(t) => log(&format!("Output underruns: queue raised to {} frames ({} underruns so far)", t, underruns)),
+                    None if now_x.saturating_sub(xrun_logged) >= 60_000_000 => {
+                        xrun_logged = now_x;
+                        log(&format!("Output underruns: queue already at its maximum, {} frames ({} underruns so far)", d.game.target(), underruns));
+                    }
+                    None => {}
                 }
             }
             // 6. Microphone → every connected PC.
@@ -604,15 +636,16 @@ fn drop_device(dev: &mut Option<Box<Device>>, shared: &Shared, why: &str) {
 }
 
 /// Waits until the PCM accepts at least one period (or timeout).
-fn wait_writable(p: &Pcm, timeout_ms: i32) -> bool {
+/// Returns (writable, an underrun was found and repaired).
+fn wait_writable(p: &Pcm, timeout_ms: i32) -> (bool, bool) {
     let mut pfd = libc::pollfd { fd: p.fd(), events: libc::POLLOUT, revents: 0 };
     let r = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
     if r > 0 && pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-        // Underrun leaves the PCM in XRUN state with POLLERR: re-prepare.
-        let _ = p.prepare();
-        return true;
+        // Underrun leaves the PCM in XRUN state with POLLERR: start over.
+        let _ = p.recover();
+        return (true, true);
     }
-    r > 0
+    (r > 0, false)
 }
 
 fn write_all(p: &Pcm, samples: &[i16]) -> Result<(), XferError> {
@@ -624,7 +657,7 @@ fn write_all(p: &Pcm, samples: &[i16]) -> Result<(), XferError> {
             Ok(n) => done += n * ch,
             Err(XferError::Again) if tries < 2 => {
                 tries += 1;
-                wait_writable(p, 10);
+                let _ = wait_writable(p, 10);
             }
             Err(e) => return Err(e),
         }
