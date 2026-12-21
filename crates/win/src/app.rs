@@ -125,6 +125,8 @@ pub struct App {
     pub ui: Mutex<UiState>,
     pub audio: Arc<audio::Shared>,
     pub link: Arc<Link>,
+    /// Receivers seen on the network and the one the user chose.
+    pub discovery: Arc<Discovery>,
     pub settings: Mutex<Settings>,
     #[allow(dead_code)]
     pub stop: Arc<AtomicBool>,
@@ -317,11 +319,14 @@ pub fn main() {
         device_gen: AtomicU32::new(0),
     });
     let manual = settings.cfg.get("server").and_then(discovery::parse_manual);
+    let discovery = Arc::new(Discovery::start());
+    discovery.set_preferred(settings.cfg.get("receiver").map(|s| s.to_string()));
     let client_id = settings.client_id();
     let app = Arc::new(App {
         ui: Mutex::new(UiState::default()),
         audio: audio.clone(),
         link: link.clone(),
+        discovery: discovery.clone(),
         settings: Mutex::new(settings),
         stop: stop.clone(),
         first_run,
@@ -340,7 +345,7 @@ pub fn main() {
         std::thread::Builder::new()
             .name("net".into())
             .spawn(move || {
-                let disc = Discovery::start();
+                let disc = discovery;
                 let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
                 let cfg = ClientConfig { client_id, name: host, manual };
                 let mut h = NetHandler { app: app2.clone(), mic: mic_tx };

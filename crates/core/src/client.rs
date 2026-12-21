@@ -61,6 +61,9 @@ pub struct Link {
     pub key: Mutex<Option<Key>>,
     pub key_generation: AtomicU32,
     pub paused: AtomicBool,
+    /// Set to drop the connection and look for the receiver again (the
+    /// user chose another one).
+    pub reconnect: AtomicBool,
     /// Windows capture latency estimate (µs), reported to the Pi.
     pub capture_us: AtomicU32,
     /// Clock offset receiver − PC (µs) and whether it is known, for
@@ -90,6 +93,7 @@ impl Link {
             key: Mutex::new(key),
             key_generation: AtomicU32::new(0),
             paused: AtomicBool::new(false),
+            reconnect: AtomicBool::new(false),
             capture_us: AtomicU32::new(0),
             offset_us: std::sync::atomic::AtomicI64::new(0),
             offset_valid: AtomicBool::new(false),
@@ -191,6 +195,15 @@ pub fn run(
                 retry_at = 0;
                 set_state(State::Searching, &mut state, handler);
             }
+        }
+
+        if link.reconnect.swap(false, Ordering::Relaxed) {
+            link.set_connected(None, 0, 0);
+            clock.reset();
+            link.offset_valid.store(false, Ordering::Relaxed);
+            retry_at = 0;
+            state = State::Connecting(SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0));
+            set_state(State::Searching, &mut state, handler);
         }
 
         // Start a handshake when idle.

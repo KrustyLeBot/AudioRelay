@@ -32,6 +32,10 @@ const ID_LOG: usize = 16;
 const ID_SETUP_HELP: usize = 17;
 const ID_LOCAL: usize = 18;
 const ID_QUIT: usize = 19;
+/// Receiver choice: ID_RECEIVER_ANY, then one id per receiver seen.
+const ID_RECEIVER_ANY: usize = 200;
+const ID_RECEIVER_FIRST: usize = 201;
+const ID_RECEIVER_LAST: usize = 232;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IconColor {
@@ -57,6 +61,8 @@ struct Ctx {
     welcome_shown: bool,
     missing_shown: bool,
     rename_tried: bool,
+    /// Receiver names behind the ids of the last menu shown.
+    menu_receivers: Vec<String>,
     update_msg: Option<String>,
 }
 
@@ -506,6 +512,28 @@ fn show_menu(hwnd: HWND) {
         let auto = settings::autostart_enabled();
         add(MF_STRING | if auto { MF_CHECKED } else { MF_UNCHECKED }, ID_AUTOSTART, "Démarrage automatique");
         add(MF_STRING, ID_PASSWORD, "Mot de passe du récepteur…");
+        // Which receiver, when several are on the network (Pi, phone...).
+        if let Ok(sub) = CreatePopupMenu() {
+            let chosen = app.discovery.preferred();
+            let seen = app.discovery.all();
+            let sub_add = |flags: MENU_ITEM_FLAGS, id: usize, text: &str| {
+                let t = wide(text);
+                let _ = AppendMenuW(sub, flags, id, PCWSTR(t.as_ptr()));
+            };
+            sub_add(MF_STRING | if chosen.is_none() { MF_CHECKED } else { MF_UNCHECKED }, ID_RECEIVER_ANY, "Automatique (le premier trouvé)");
+            let mut listed = false;
+            for (i, f) in seen.iter().take(ID_RECEIVER_LAST - ID_RECEIVER_FIRST + 1).enumerate() {
+                let on = chosen.as_ref().is_some_and(|c| c.eq_ignore_ascii_case(&f.name));
+                listed |= on;
+                sub_add(MF_STRING | if on { MF_CHECKED } else { MF_UNCHECKED }, ID_RECEIVER_FIRST + i, &format!("{} ({})", f.name, f.addr.ip()));
+            }
+            if let (Some(c), false) = (&chosen, listed) {
+                sub_add(MF_STRING | MF_CHECKED | MF_GRAYED, 0, &format!("{c} (introuvable pour l'instant)"));
+            }
+            let t = wide(&format!("Récepteur ({} trouvé{})", seen.len(), if seen.len() > 1 { "s" } else { "" }));
+            let _ = AppendMenuW(m, MF_POPUP, sub.0 as usize, PCWSTR(t.as_ptr()));
+            with_ctx(|c| c.menu_receivers = seen.iter().map(|f| f.name.clone()).collect());
+        }
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
         add(MF_STRING, ID_SETUP_HELP, "Aide : réglages Windows et Discord");
         add(MF_STRING, ID_RENAME, "Reconfigurer (câbles et Windows)");
@@ -546,6 +574,23 @@ fn on_command(hwnd: HWND, id: usize) {
                 s.cfg.set("local_mode", if on { "1" } else { "0" });
                 s.save();
                 drop(s);
+                refresh(c);
+            });
+        }
+        ID_RECEIVER_ANY..=ID_RECEIVER_LAST => {
+            with_ctx(|c| {
+                let name = if id == ID_RECEIVER_ANY { None } else { c.menu_receivers.get(id - ID_RECEIVER_FIRST).cloned() };
+                if id != ID_RECEIVER_ANY && name.is_none() {
+                    return;
+                }
+                let mut s = c.app.settings.lock().unwrap();
+                s.cfg.set("receiver", name.as_deref().unwrap_or(""));
+                s.save();
+                drop(s);
+                crate::util::log(&format!("Receiver chosen: {}", name.as_deref().unwrap_or("any")));
+                c.app.discovery.set_preferred(name);
+                // Leave the current one and connect to the choice.
+                c.app.link.reconnect.store(true, Ordering::Relaxed);
                 refresh(c);
             });
         }
@@ -1044,6 +1089,7 @@ pub fn run(app: Arc<App>) {
                 welcome_shown: false,
                 missing_shown: false,
                 rename_tried: false,
+                menu_receivers: Vec::new(),
                 update_msg: None,
             })
         });
