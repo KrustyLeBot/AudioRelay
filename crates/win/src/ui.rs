@@ -687,6 +687,39 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(0)
         }
+        // Sleep and wake. 4 = PBT_APMSUSPEND, 0x12 = PBT_APMRESUMEAUTOMATIC.
+        0x0218 => {
+            match wp.0 {
+                4 => with_ctx(|c| {
+                    let a = &c.app.audio;
+                    crate::util::log("Windows goes to sleep: closing the audio devices");
+                    a.suspended.store(true, Ordering::Relaxed);
+                    a.device_gen.fetch_add(1, Ordering::Relaxed);
+                    // Windows waits for this message: give the audio threads
+                    // the time to let go of the headset.
+                    let t0 = std::time::Instant::now();
+                    while a.local_active.load(Ordering::Relaxed) && t0.elapsed().as_millis() < 1500 {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }),
+                0x12 => with_ctx(|c| {
+                    let app = c.app.clone();
+                    if app.audio.suspended.load(Ordering::Relaxed) {
+                        crate::util::log("Windows woke up: reopening the audio devices in 3 s");
+                        std::thread::spawn(move || {
+                            // The USB headset needs a moment to come back.
+                            std::thread::sleep(std::time::Duration::from_secs(3));
+                            app.audio.suspended.store(false, Ordering::Relaxed);
+                            app.audio.device_gen.fetch_add(1, Ordering::Relaxed);
+                            crate::util::log("Audio devices reopened after sleep");
+                        });
+                    }
+                }),
+                _ => None,
+            };
+            LRESULT(1)
+        }
         WM_COMMAND => {
             on_command(hwnd, (wp.0 & 0xFFFF) as usize);
             LRESULT(0)

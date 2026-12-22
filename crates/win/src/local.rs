@@ -269,7 +269,7 @@ fn set_off(sh: &Shared, err: Option<String>) {
 }
 
 fn current(sh: &Shared) -> Option<LocalHeadset> {
-    if !sh.local_enabled.load(Ordering::Relaxed) {
+    if !sh.local_enabled.load(Ordering::Relaxed) || sh.suspended.load(Ordering::Relaxed) {
         return None;
     }
     let filter = sh.local_filter.lock().unwrap().clone();
@@ -319,7 +319,15 @@ pub fn local_thread(sh: Arc<Shared>, mut audio: spsc::Consumer, mut mic: spsc::P
             Ok(v) => v,
             Err(e) => {
                 log(&format!("Cannot open the local headset: {e}"));
-                set_off(&sh, Some(format!("Casque local inaccessible : {}", e.message())));
+                // 0x8889000A = AUDCLNT_E_DEVICE_IN_USE.
+                let why = if e.code().0 as u32 == 0x8889_000A {
+                    "occupé par un autre programme, ou par un ancien AudioRelay bloqué. Débranche et rebranche le dongle USB, sinon redémarre le PC".to_string()
+                } else if e.message().is_empty() {
+                    format!("erreur {:#010X}", e.code().0 as u32)
+                } else {
+                    e.message()
+                };
+                set_off(&sh, Some(format!("Casque local inaccessible : {why}")));
                 sleep_unless_stopped(&sh, 3000);
                 continue;
             }
@@ -415,7 +423,7 @@ pub fn local_thread(sh: Arc<Shared>, mut audio: spsc::Consumer, mut mic: spsc::P
                     log(&format!("Local loop woke late: mean {mean} µs, max {max} µs (queue {target} frames)"));
                 }
             }
-            if gone.load(Ordering::Relaxed) {
+            if gone.load(Ordering::Relaxed) || sh.suspended.load(Ordering::Relaxed) {
                 break None;
             }
             audio.drain(|d| {
@@ -586,7 +594,7 @@ pub fn local_thread(sh: Arc<Shared>, mut audio: spsc::Consumer, mut mic: spsc::P
                 log("Local mode off (headset unplugged or mode disabled)");
                 // Windows may have moved its defaults to the headset while it
                 // was plugged in: put them back on the cables.
-                if sh.local_enabled.load(Ordering::Relaxed) && current(&sh).is_none() {
+                if sh.local_enabled.load(Ordering::Relaxed) && !sh.suspended.load(Ordering::Relaxed) && current(&sh).is_none() {
                     devices::set_windows_defaults();
                 }
             }

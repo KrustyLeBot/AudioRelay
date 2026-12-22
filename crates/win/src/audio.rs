@@ -85,6 +85,17 @@ pub struct Shared {
     /// Bumped when the devices change or on « Reconfigurer »: the audio
     /// threads pick their endpoints again.
     pub device_gen: AtomicU32,
+    /// Windows is going to sleep (or just woke up): every audio device is
+    /// closed. An exclusive stream left open across sleep can hang in the
+    /// USB audio driver on wake, and the process then cannot even be killed.
+    pub suspended: AtomicBool,
+}
+
+/// Waits while Windows sleeps. Call with every device closed.
+pub(crate) fn wait_while_suspended(sh: &Shared) {
+    while sh.suspended.load(Ordering::Relaxed) && !sh.stop.load(Ordering::Relaxed) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }
 
 pub(crate) struct ComGuard;
@@ -718,6 +729,7 @@ pub fn capture_thread(sh: Arc<Shared>, mut local: spsc::Producer) {
     let mut sent_told: u64 = 0;
 
     while !sh.stop.load(Ordering::Relaxed) {
+        wait_while_suspended(&sh);
         let gen = sh.device_gen.load(Ordering::Relaxed);
         let Some(lay) = devices::layout() else {
             set_capture_error(&sh, Some("Aucun câble virtuel : installez Virtual Audio Cable (voir le README)".into()));
@@ -1219,6 +1231,7 @@ pub fn mic_thread(sh: Arc<Shared>, mut queue: spsc::Consumer, mut local: spsc::C
     let mut scratch = vec![0i16; 48_000];
 
     while !sh.stop.load(Ordering::Relaxed) {
+        wait_while_suspended(&sh);
         let gen = sh.device_gen.load(Ordering::Relaxed);
         let lay = devices::layout();
         let source = lay.as_ref().and_then(|l| l.mic_source.clone());

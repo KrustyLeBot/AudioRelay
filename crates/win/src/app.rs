@@ -335,6 +335,7 @@ pub fn main() {
         cable_capture: AtomicBool::new(settings.cfg.get_bool("cable_capture", false)),
         low_latency_cables: AtomicBool::new(settings.cfg.get_bool("low_latency_cables", true)),
         device_gen: AtomicU32::new(0),
+        suspended: AtomicBool::new(false),
     });
     let manual = settings.cfg.get("server").and_then(discovery::parse_manual);
     let discovery = Arc::new(Discovery::start());

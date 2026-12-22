@@ -39,8 +39,12 @@ static LOG: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
 
 pub fn init_log(name: &str) {
     let path = app_dir().join(format!("{name}.log"));
-    // Keep the previous run's log, start a fresh one.
-    let _ = std::fs::rename(&path, app_dir().join(format!("{name}.old.log")));
+    // Keep the logs of the three previous runs, start a fresh one: after a
+    // hang the interesting run is often two restarts back.
+    let old = |n: u32| app_dir().join(if n == 1 { format!("{name}.old.log") } else { format!("{name}.old{n}.log") });
+    let _ = std::fs::rename(old(2), old(3));
+    let _ = std::fs::rename(old(1), old(2));
+    let _ = std::fs::rename(&path, old(1));
     let f = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(path).ok();
     let _ = LOG.set(Mutex::new(f));
 }
