@@ -58,7 +58,32 @@ pub fn wifi_iface() -> Option<String> {
     default_iface().filter(|i| is_wireless(i)).or_else(|| wireless_ifaces().into_iter().next())
 }
 
-/// Helper interface created by `audiorelay roam`; it carries no traffic.
+/// Address of the access point a wireless interface is connected to.
+pub fn access_point(iface: &str) -> Option<[u8; 6]> {
+    const SIOCGIWAP: u32 = 0x8B15;
+    // struct iwreq: interface name, then a sockaddr with the address.
+    #[repr(C, align(8))]
+    struct IwReq([u8; 32]);
+    let mut r = IwReq([0; 32]);
+    let n = iface.as_bytes();
+    if n.len() > 15 {
+        return None;
+    }
+    r.0[..n.len()].copy_from_slice(n);
+    let ok = unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return None;
+        }
+        let ok = libc::ioctl(fd, SIOCGIWAP as _, &mut r) == 0;
+        libc::close(fd);
+        ok
+    };
+    let ap: [u8; 6] = r.0[18..24].try_into().ok()?;
+    (ok && ap != [0; 6]).then_some(ap)
+}
+
+/// Helper interface created by `audiorelay roam`; it only receives beacons.
 pub const AWAKE_IFACE: &str = "ar-awake";
 
 /// All wireless interfaces, without our own helper one.

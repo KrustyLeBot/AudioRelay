@@ -127,6 +127,10 @@ pub struct JitterBuffer {
     /// Extra margin after underruns (frames).
     guard: i64,
     in_spike: bool,
+    /// Local time of the last packet, and until when its followers are
+    /// left out of the statistics (see `note_delay`).
+    last_arrival: Option<u64>,
+    settle_until: u64,
     /// Network delay statistics, in two rotating 5 s segments.
     seg_start: Option<u64>,
     delay_min: [i64; 2],
@@ -152,6 +156,10 @@ const ONE: u32 = 1 << 16;
 const HIST_BINS: usize = 256;
 const HIST_BIN_US: i64 = 250;
 const SEGMENT_US: u64 = 5_000_000;
+/// No packet for this long: the link was cut. The packets of the next
+/// moment do not count as jitter.
+const CUT_US: u64 = 100_000;
+const SETTLE_US: u64 = 200_000;
 /// Queued audio beyond the margin that is dropped at once instead of
 /// being played faster.
 const BACKLOG_US: i64 = 20_000;
@@ -187,6 +195,8 @@ impl JitterBuffer {
             quiet_frames: 0,
             guard: 0,
             in_spike: false,
+            last_arrival: None,
+            settle_until: 0,
             seg_start: None,
             delay_min: [i64::MAX; 2],
             hist: [[0; HIST_BINS]; 2],
@@ -341,6 +351,16 @@ impl JitterBuffer {
             self.in_spike = false;
         }
         self.counters.max_excess_us = self.counters.max_excess_us.max(excess.min(u32::MAX as i64) as u32);
+        // The link was cut (a move to another access point) and what was
+        // waiting comes at once: that says nothing about the packets to
+        // come, and counting it kept 40 ms of delay for 10-15 s.
+        if self.last_arrival.is_some_and(|t| meta.arrival.saturating_sub(t) >= CUT_US) {
+            self.settle_until = meta.arrival + SETTLE_US;
+        }
+        self.last_arrival = Some(meta.arrival);
+        if meta.arrival < self.settle_until {
+            return excess;
+        }
         let bin = ((excess / HIST_BIN_US) as usize).min(HIST_BINS - 1);
         self.hist[0][bin] = self.hist[0][bin].saturating_add(1);
         excess
@@ -583,6 +603,30 @@ mod tests {
 
     fn meta(seq: u32) -> PacketMeta {
         PacketMeta { capture_ts: seq as u64 * 2500, send_offset_us: 2500, arrival: 0 }
+    }
+
+    /// A cut of 180 ms (a move between two access points) whose packets
+    /// then come all at once must not leave a long delay behind.
+    #[test]
+    fn a_cut_does_not_raise_the_margin() {
+        let mut jb = JitterBuffer::new(cfg());
+        let mut out = vec![0i16; FPP];
+        let mut most = 0;
+        for i in 0..2400u32 {
+            let t = i as u64 * 2500;
+            let mut put = |seq: u32| jb.insert(seq, PacketMeta { arrival: t + 100, ..meta(seq) }, &packet(seq));
+            match i {
+                1200..=1271 => {}
+                1272 => (1200..=1272).for_each(&mut put),
+                _ => put(i),
+            }
+            jb.read(&mut out, FPP, t + 1000);
+            if i > 1700 {
+                most = most.max(jb.margin_frames());
+            }
+        }
+        // Under 5 ms; 40 ms when the burst was counted as jitter.
+        assert!(most < 240, "margin {most}");
     }
 
     #[test]

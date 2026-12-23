@@ -3,6 +3,8 @@
 #[cfg(target_os = "linux")]
 mod alsa;
 #[cfg(target_os = "linux")]
+mod beacons;
+#[cfg(target_os = "linux")]
 mod cards;
 #[cfg(target_os = "linux")]
 mod fakepc;

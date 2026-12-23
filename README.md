@@ -229,8 +229,11 @@ short gap in the sound). It does not scan while the signal is good. Its log:
 
 The helper also shortens the cut of each move: ARP requests are repeated every
 30 ms instead of every second, and Realtek adapters (rtw88 drivers) stay
-powered between two access points thanks to an unused monitor interface,
-`ar-awake` (the driver otherwise restarts the chip, about 1 s over USB).
+powered between two access points thanks to a monitor interface, `ar-awake`
+(the driver otherwise restarts the chip, about 1 s over USB). With these
+adapters the helper reads the beacons received on `ar-awake` instead of
+scanning: it knows the signal of every access point at all times and moves
+within a second of another one becoming clearly better.
 
 
 `install` also disables Wi-Fi power saving (persistently, re-applied at every

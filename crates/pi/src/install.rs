@@ -1,5 +1,6 @@
 //! `audiorelay install | uninstall | update | tune | password`.
 
+use crate::beacons::{Listener, Signals};
 use crate::server::log;
 use audiorelay_core::auth;
 use audiorelay_core::config::Config;
@@ -86,6 +87,8 @@ const ROAM_EVERY_S: u64 = 2;
 const ROAM_GAIN_DB: i32 = 10;
 /// A move is not followed by another one before this long.
 const ROAM_REST_S: u64 = 8;
+/// Same, when the beacons are followed.
+const BEACON_REST_S: u64 = 4;
 
 /// Extra interface that keeps a Realtek adapter powered (see `keep_awake`).
 const AWAKE_IFACE: &str = crate::sysinfo::AWAKE_IFACE;
@@ -98,8 +101,8 @@ const ARP_RETRY_MS: &str = "30";
 /// has no access point, even between two access points: a move then costs a
 /// full restart with a firmware upload, about 1 s over USB. A monitor
 /// interface that is up makes the kernel count the adapter as in use, so
-/// the chip stays on. It receives nothing special ("flags none") and is
-/// never read.
+/// the chip stays on. It also receives the beacons of every access point on
+/// the channel, which `beacons` reads.
 fn keep_awake(iface: &str) -> bool {
     let _ = quiet("iw", &["dev", iface, "interface", "add", AWAKE_IFACE, "type", "monitor", "flags", "none"]);
     let _ = quiet("nmcli", &["device", "set", AWAKE_IFACE, "managed", "no"]);
@@ -187,11 +190,44 @@ fn ask_roam(iface: &str, bssid: &str) -> Result<(), String> {
     run(&["--system", "call", "fi.w1.wpa_supplicant1", &path, "fi.w1.wpa_supplicant1.Interface", "Roam", "s", bssid]).map(|_| ())
 }
 
+/// Asks for a move, waits for its end and logs it. Clears `awake_allowed`
+/// when the adapter is left without any access point.
+fn move_to(iface: &str, cur_dbm: i32, cur: &str, dbm: i32, bssid: &str, awake_allowed: &mut bool) {
+    use std::time::{Duration, Instant};
+    let what = format!("Wi-Fi: {cur_dbm} dBm on {cur}, {dbm} dBm seen on {bssid}");
+    let asked = Instant::now();
+    if let Err(e) = ask_roam(iface, bssid) {
+        log(&format!("{what}: move refused ({e})"));
+        return;
+    }
+    let mut now_ap = String::new();
+    while asked.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+        now_ap = current_ap(iface).unwrap_or_default();
+        if now_ap.eq_ignore_ascii_case(bssid) {
+            log(&format!("{what}: move asked, done in {} ms", asked.elapsed().as_millis()));
+            return;
+        }
+    }
+    log(&format!("{what}: move asked, but now on {}", if now_ap.is_empty() { "none" } else { &now_ap }));
+    if now_ap.is_empty() && *awake_allowed && needs_keep_awake(iface) {
+        log("Wi-Fi: no access point 5 s after a move; the adapter is not kept powered any more");
+        *awake_allowed = false;
+        let _ = quiet("iw", &["dev", AWAKE_IFACE, "del"]);
+    }
+}
+
 /// `audiorelay roam`: on a mesh (several access points, one name) Linux
 /// stays on the first access point until its signal is very bad, and the
 /// sound breaks long before.
 ///
-/// While the signal is weak the helper scans the current channel only
+/// With a Realtek adapter the helper follows the beacons of all access
+/// points (see `beacons`) and moves as soon as another one is clearly
+/// better, before the link breaks. One scan of the current channel comes
+/// just before the move: wpa_supplicant only moves to an access point it
+/// has seen lately.
+///
+/// With other adapters, or if no beacon comes: while the signal is weak it scans the current channel only
 /// (mesh access points usually share it; such a scan does not leave the
 /// channel, so the sound goes on), reads the fresh signal of every access
 /// point of the same network and asks for a move when one is clearly
@@ -209,8 +245,36 @@ pub fn roam_watch() -> io::Result<()> {
     // Cleared if a move fails with the chip kept on: back to the driver's
     // own way until the next start.
     let mut awake_allowed = true;
+    let mut listener: Option<Listener> = None;
+    let mut signals = Signals::default();
+    let mut last_beacon: Option<Instant> = None;
+    let mut following = false;
     loop {
-        std::thread::sleep(Duration::from_secs(1));
+        // About a second on the beacons, then the slower work below.
+        let until = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+            let Some(l) = &listener else { continue };
+            let now = Instant::now();
+            let read = l.drain(|b| {
+                last_beacon = Some(now);
+                signals.add(b, now);
+            });
+            if read.is_err() {
+                listener = None;
+                continue;
+            }
+            if last_move.is_some_and(|t| t.elapsed().as_secs() < BEACON_REST_S) {
+                continue;
+            }
+            let Some(iface) = crate::sysinfo::default_iface().filter(|i| needs_keep_awake(i)) else { continue };
+            let Some(ap) = crate::sysinfo::access_point(&iface) else { continue };
+            let Some((cur, best)) = signals.better(ap, now) else { continue };
+            // Blocks until the scan ends.
+            let _ = quiet("timeout", &["2", "iw", "dev", &iface, "scan", "freq", &best.freq.to_string()]);
+            move_to(&iface, cur.dbm as i32, &cur.id(), best.dbm as i32, &best.id(), &mut awake_allowed);
+            last_move = Some(Instant::now());
+        }
         for i in crate::sysinfo::wireless_ifaces() {
             tune_arp(&i);
             // Again after the adapter was unplugged, hence in the loop.
@@ -218,7 +282,19 @@ pub fn roam_watch() -> io::Result<()> {
                 let ok = keep_awake(&i);
                 log(&format!("Wi-Fi adapter {i} kept powered between access points: {}", if ok { "ok" } else { "failed" }));
                 awake_allowed = ok;
+                listener = None;
             }
+        }
+        if listener.is_none() && Path::new("/sys/class/net").join(AWAKE_IFACE).exists() {
+            listener = Listener::open(AWAKE_IFACE).ok();
+        }
+        // The beacons do the work: no scan.
+        if listener.is_some() && last_beacon.is_some_and(|t| t.elapsed().as_secs() < 5) {
+            if !following {
+                following = true;
+                log("Wi-Fi: following the beacons of the access points, no scan needed");
+            }
+            continue;
         }
         let Some(iface) = crate::sysinfo::wifi_iface() else { continue };
         let li = crate::sysinfo::link_info();
@@ -242,34 +318,7 @@ pub fn roam_watch() -> io::Result<()> {
         let report = last_report.is_none_or(|t| t.elapsed().as_secs() >= 20);
         match best.filter(|b| b.dbm >= cur.dbm + ROAM_GAIN_DB) {
             Some(b) => {
-                let asked = Instant::now();
-                match ask_roam(&iface, &b.bssid) {
-                    Ok(()) => {
-                        let mut now_ap = String::new();
-                        while asked.elapsed() < Duration::from_secs(5) {
-                            std::thread::sleep(Duration::from_millis(50));
-                            now_ap = current_ap(&iface).unwrap_or_default();
-                            if now_ap.eq_ignore_ascii_case(&b.bssid) {
-                                break;
-                            }
-                        }
-                        let moved = now_ap.eq_ignore_ascii_case(&b.bssid);
-                        if now_ap.is_empty() && awake_allowed && needs_keep_awake(&iface) {
-                            log("Wi-Fi: no access point 5 s after a move; the adapter is not kept powered any more");
-                            awake_allowed = false;
-                            let _ = quiet("iw", &["dev", AWAKE_IFACE, "del"]);
-                        }
-                        log(&format!(
-                            "Wi-Fi: {} dBm on {}, {} dBm seen on {}: move asked, {}",
-                            cur.dbm,
-                            cur.bssid,
-                            b.dbm,
-                            b.bssid,
-                            if moved { format!("done in {} ms", asked.elapsed().as_millis()) } else { format!("but now on {now_ap}") }
-                        ));
-                    }
-                    Err(e) => log(&format!("Wi-Fi: {} dBm on {}, {} dBm seen on {}: move refused ({e})", cur.dbm, cur.bssid, b.dbm, b.bssid)),
-                }
+                move_to(&iface, cur.dbm, &cur.bssid, b.dbm, &b.bssid, &mut awake_allowed);
                 last_move = Some(Instant::now());
                 last_report = Some(Instant::now());
             }
