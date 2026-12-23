@@ -222,9 +222,15 @@ access point until its signal is very bad. `install` therefore adds a small
 helper service, `audiorelay-roam`: while the signal is under -60 dBm it scans
 the current channel every few seconds (mesh access points usually share it,
 and such a scan does not interrupt the sound), and asks for a move when
-another access point of the same network is 10 dB better. Once a minute, if
-nothing was found, it asks for a full scan (a short gap in the sound). It does
-nothing while the signal is good. Its log: `journalctl -u audiorelay-roam`.
+another access point of the same network is 10 dB better. If the network has no
+other access point on this channel, it asks for a full scan once a minute (a
+short gap in the sound). It does not scan while the signal is good. Its log:
+`journalctl -u audiorelay-roam`.
+
+The helper also shortens the cut of each move: ARP requests are repeated every
+30 ms instead of every second, and Realtek adapters (rtw88 drivers) stay
+powered between two access points thanks to an unused monitor interface,
+`ar-awake` (the driver otherwise restarts the chip, about 1 s over USB).
 
 
 `install` also disables Wi-Fi power saving (persistently, re-applied at every

@@ -82,10 +82,53 @@ WantedBy=multi-user.target
 /// Signal under which the helper looks for a better access point, how
 /// often, and how much better (dB) one must be.
 const ROAM_BELOW_DBM: i32 = -60;
-const ROAM_EVERY_S: u64 = 4;
+const ROAM_EVERY_S: u64 = 2;
 const ROAM_GAIN_DB: i32 = 10;
 /// A move is not followed by another one before this long.
-const ROAM_REST_S: u64 = 15;
+const ROAM_REST_S: u64 = 8;
+
+/// Extra interface that keeps a Realtek adapter powered (see `keep_awake`).
+const AWAKE_IFACE: &str = crate::sysinfo::AWAKE_IFACE;
+/// Time between two ARP requests (ms). Linux waits 1 s by default, and the
+/// first request after a move is often lost: nothing left for the PC until
+/// the second one.
+const ARP_RETRY_MS: &str = "30";
+
+/// The in-kernel Realtek drivers (rtw88) power the chip off as soon as it
+/// has no access point, even between two access points: a move then costs a
+/// full restart with a firmware upload, about 1 s over USB. A monitor
+/// interface that is up makes the kernel count the adapter as in use, so
+/// the chip stays on. It receives nothing special ("flags none") and is
+/// never read.
+fn keep_awake(iface: &str) -> bool {
+    let _ = quiet("iw", &["dev", iface, "interface", "add", AWAKE_IFACE, "type", "monitor", "flags", "none"]);
+    let _ = quiet("nmcli", &["device", "set", AWAKE_IFACE, "managed", "no"]);
+    let ok = quiet("ip", &["link", "set", AWAKE_IFACE, "up"]);
+    if !ok {
+        let _ = quiet("iw", &["dev", AWAKE_IFACE, "del"]);
+    }
+    ok
+}
+
+fn needs_keep_awake(iface: &str) -> bool {
+    std::fs::read_link(format!("/sys/class/net/{iface}/device/driver"))
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().starts_with("rtw")))
+        .unwrap_or(false)
+}
+
+/// Kernel network settings that shorten the silence after a move.
+fn tune_arp(iface: &str) {
+    let set = |path: String, v: &str| {
+        if std::fs::read_to_string(&path).is_ok_and(|t| t.trim() != v) {
+            let _ = std::fs::write(&path, v);
+        }
+    };
+    set(format!("/proc/sys/net/ipv4/neigh/{iface}/retrans_time_ms"), ARP_RETRY_MS);
+    // With two Wi-Fi interfaces on one network, each answers only for its
+    // own address (by default both answer for both).
+    set(format!("/proc/sys/net/ipv4/conf/{iface}/arp_ignore"), "1");
+}
 
 #[derive(Debug, Clone, PartialEq)]
 struct SeenAp {
@@ -152,17 +195,31 @@ fn ask_roam(iface: &str, bssid: &str) -> Result<(), String> {
 /// (mesh access points usually share it; such a scan does not leave the
 /// channel, so the sound goes on), reads the fresh signal of every access
 /// point of the same network and asks for a move when one is clearly
-/// better. Once a minute, if that found nothing, it asks NetworkManager
-/// for a full scan (a short gap in the sound) in case the other access
-/// points are on other channels.
+/// better. When no other access point of the network is on this channel, it
+/// asks NetworkManager for a full scan once a minute (a short gap in the
+/// sound).
+///
+/// It also shortens the moves themselves: see `keep_awake` and `tune_arp`.
 pub fn roam_watch() -> io::Result<()> {
     use std::time::{Duration, Instant};
     let mut last_look: Option<Instant> = None;
     let mut last_full: Option<Instant> = None;
     let mut last_move: Option<Instant> = None;
     let mut last_report: Option<Instant> = None;
+    // Cleared if a move fails with the chip kept on: back to the driver's
+    // own way until the next start.
+    let mut awake_allowed = true;
     loop {
         std::thread::sleep(Duration::from_secs(1));
+        for i in crate::sysinfo::wireless_ifaces() {
+            tune_arp(&i);
+            // Again after the adapter was unplugged, hence in the loop.
+            if awake_allowed && needs_keep_awake(&i) && !Path::new("/sys/class/net").join(AWAKE_IFACE).exists() {
+                let ok = keep_awake(&i);
+                log(&format!("Wi-Fi adapter {i} kept powered between access points: {}", if ok { "ok" } else { "failed" }));
+                awake_allowed = ok;
+            }
+        }
         let Some(iface) = crate::sysinfo::wifi_iface() else { continue };
         let li = crate::sysinfo::link_info();
         if li.link != audiorelay_core::proto::LINK_WIFI || li.dbm == 0 || li.dbm as i32 >= ROAM_BELOW_DBM {
@@ -176,7 +233,7 @@ pub fn roam_watch() -> io::Result<()> {
         let Some(cur) = dump().into_iter().find(|a| a.associated) else { continue };
         // Current channel only: the radio stays where the sound is.
         let _ = quiet("iw", &["dev", &iface, "scan", "trigger", "freq", &cur.freq.to_string()]);
-        std::thread::sleep(Duration::from_millis(1200));
+        std::thread::sleep(Duration::from_millis(500));
         let seen = dump();
         let Some(cur) = seen.iter().find(|a| a.associated).cloned() else { continue };
         let mut others: Vec<&SeenAp> = seen.iter().filter(|a| !a.associated && a.ssid == cur.ssid && a.age_ms < 5_000).collect();
@@ -185,18 +242,30 @@ pub fn roam_watch() -> io::Result<()> {
         let report = last_report.is_none_or(|t| t.elapsed().as_secs() >= 20);
         match best.filter(|b| b.dbm >= cur.dbm + ROAM_GAIN_DB) {
             Some(b) => {
+                let asked = Instant::now();
                 match ask_roam(&iface, &b.bssid) {
                     Ok(()) => {
-                        std::thread::sleep(Duration::from_millis(1500));
-                        let now_ap = current_ap(&iface).unwrap_or_default();
+                        let mut now_ap = String::new();
+                        while asked.elapsed() < Duration::from_secs(5) {
+                            std::thread::sleep(Duration::from_millis(50));
+                            now_ap = current_ap(&iface).unwrap_or_default();
+                            if now_ap.eq_ignore_ascii_case(&b.bssid) {
+                                break;
+                            }
+                        }
                         let moved = now_ap.eq_ignore_ascii_case(&b.bssid);
+                        if now_ap.is_empty() && awake_allowed && needs_keep_awake(&iface) {
+                            log("Wi-Fi: no access point 5 s after a move; the adapter is not kept powered any more");
+                            awake_allowed = false;
+                            let _ = quiet("iw", &["dev", AWAKE_IFACE, "del"]);
+                        }
                         log(&format!(
                             "Wi-Fi: {} dBm on {}, {} dBm seen on {}: move asked, {}",
                             cur.dbm,
                             cur.bssid,
                             b.dbm,
                             b.bssid,
-                            if moved { "done".to_string() } else { format!("but now on {now_ap}") }
+                            if moved { format!("done in {} ms", asked.elapsed().as_millis()) } else { format!("but now on {now_ap}") }
                         ));
                     }
                     Err(e) => log(&format!("Wi-Fi: {} dBm on {}, {} dBm seen on {}: move refused ({e})", cur.dbm, cur.bssid, b.dbm, b.bssid)),
@@ -211,7 +280,9 @@ pub fn roam_watch() -> io::Result<()> {
                     log(&format!("Wi-Fi weak ({} dBm on {}), nothing {ROAM_GAIN_DB} dB better on its channel: {}", cur.dbm, cur.bssid, if list.is_empty() { "no other access point seen".into() } else { list }));
                 }
                 // Other channels, rarely: this one interrupts the sound.
-                if last_full.is_none_or(|t| t.elapsed().as_secs() >= 60) {
+                // Not when this network has other access points here: a
+                // mesh keeps one channel, there is nothing to find.
+                if others.is_empty() && last_full.is_none_or(|t| t.elapsed().as_secs() >= 60) {
                     last_full = Some(Instant::now());
                     let _ = quiet("nmcli", &["device", "wifi", "rescan", "ifname", &iface]);
                 }
@@ -413,6 +484,7 @@ pub fn uninstall() -> io::Result<()> {
     require_root()?;
     let _ = quiet("systemctl", &["disable", "--now", "audiorelay"]);
     let _ = quiet("systemctl", &["disable", "--now", "audiorelay-roam"]);
+    let _ = quiet("iw", &["dev", AWAKE_IFACE, "del"]);
     for p in [UNIT_PATH, ROAM_UNIT_PATH, NM_CONF_PATH, BIN_PATH] {
         let _ = std::fs::remove_file(p);
     }

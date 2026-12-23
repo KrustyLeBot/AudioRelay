@@ -58,13 +58,16 @@ pub fn wifi_iface() -> Option<String> {
     default_iface().filter(|i| is_wireless(i)).or_else(|| wireless_ifaces().into_iter().next())
 }
 
-/// All wireless interfaces.
+/// Helper interface created by `audiorelay roam`; it carries no traffic.
+pub const AWAKE_IFACE: &str = "ar-awake";
+
+/// All wireless interfaces, without our own helper one.
 pub fn wireless_ifaces() -> Vec<String> {
     let mut v = Vec::new();
     if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().to_string();
-            if is_wireless(&n) {
+            if n != AWAKE_IFACE && is_wireless(&n) {
                 v.push(n);
             }
         }
