@@ -28,7 +28,6 @@ import android.os.PowerManager;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 
 /**
  * Foreground service that keeps the receiver running with the screen off:
@@ -108,7 +107,15 @@ public class RelayService extends Service {
         if (running) {
             return START_STICKY;
         }
-        startForegroundCompat();
+        try {
+            startForegroundCompat();
+        } catch (RuntimeException e) {
+            // Android may refuse the microphone to a service it restarts in the
+            // background. Wait for the next start rather than crash the app.
+            Native.log("Démarrage refusé par Android : " + e.getMessage());
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         SharedPreferences p = Prefs.get(this);
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AudioRelay:relay");
@@ -196,16 +203,7 @@ public class RelayService extends Service {
     }
 
     private void updateNotification() {
-        int lat = Native.latencyUs();
-        int clients = Native.clients();
-        String text;
-        if (clients == 0) {
-            text = "En attente d'un PC";
-        } else if (lat > 0) {
-            text = String.format(Locale.FRANCE, "AudioRelay : %.0f ms · %d PC", lat / 1000.0, clients);
-        } else {
-            text = clients + " PC connecté(s)";
-        }
+        String text = AudioRelay.status();
         if (!text.equals(lastText)) {
             lastText = text;
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);

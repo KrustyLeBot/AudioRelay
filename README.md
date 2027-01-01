@@ -301,6 +301,23 @@ to a Pi (same protocol, same password prompt, same statistics window).
   streamed straight into an Android install session (no file left behind);
   Android asks once for "install unknown apps", then for each install.
 
+### Inside another app: `AudioRelay.aar`
+
+Each release also holds the receiver as an Android library, built by the same
+script from the same code. It comes with its permissions, service, screen and
+native code, but no launcher icon and no self-update. The host app needs
+`minSdk` 27 or more and one line, `implementation(files("libs/AudioRelay.aar"))`,
+then uses the `AudioRelay` class:
+
+- `setEnabled(context, true)`: plugging a USB headset in starts the receiver,
+  unplugging it stops it. Off by default, and off again with `false`.
+- `isEnabled(context)`, `isRunning()`, `hasPassword(context)`, `status()`.
+- `openScreen(context)`: AudioRelay's own screen (password, microphone
+  permission, settings, statistics).
+
+Do not leave automatic start on in both the standalone app and a host app on
+the same phone: they would compete for the headset and the network port.
+
 ### Can the Android audio delay be measured?
 
 Yes, mostly. AAudio reports timestamps (`AAudioStream_getTimestamp`): for a
@@ -359,6 +376,8 @@ say which side to update.
 | `audiorelay-armv7` | Raspberry Pi 2, 3, Zero 2 W (32-bit OS) |
 | `audiorelay-aarch64` | Raspberry Pi 3, 4, 5, Zero 2 W (64-bit OS) |
 | `AudioRelay.apk` | Android 8.1+ phone (receiver instead of the Pi) |
+| `AudioRelay.aar` | The same receiver as a library, for another Android app |
+| `AudioRelay-aar.txt` | Build number, and a hash that only changes with the Android part |
 | `audiorelay-x86_64` | Any 64-bit Linux PC (testing) |
 
 ### Repository layout

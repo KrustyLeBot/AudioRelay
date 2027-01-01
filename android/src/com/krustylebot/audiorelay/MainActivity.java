@@ -5,6 +5,7 @@ import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
@@ -16,6 +17,7 @@ import android.provider.Settings;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.view.View;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.CheckBox;
@@ -148,6 +150,58 @@ public class MainActivity extends Activity {
         battery.setOnClickListener(v -> askBatteryExemption());
         root.addView(battery);
 
+        // Inside another app, that app brings the updates.
+        if (!AudioRelay.embedded(this)) {
+            addUpdateButton(root);
+        }
+
+        Button copy = new Button(this);
+        copy.setText("Copier (stats + journal)");
+        copy.setOnClickListener(v -> {
+            String text = "AudioRelay Android\n" + devices.getText() + "\n\n" + (RelayService.running ? Native.status() : "Service arrêté.");
+            android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("AudioRelay", text));
+            Toast.makeText(this, "Copié", Toast.LENGTH_SHORT).show();
+        });
+        root.addView(copy);
+
+        status = new TextView(this);
+        status.setTypeface(Typeface.MONOSPACE);
+        status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        status.setTextIsSelectable(true);
+        status.setPadding(0, pad, 0, 0);
+        root.addView(status);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(root);
+        if (Build.VERSION.SDK_INT >= 30) {
+            // Apps targeting Android 15 draw under the system bars.
+            scroll.setOnApplyWindowInsetsListener((v, in) -> {
+                Insets bars = in.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                return WindowInsets.CONSUMED;
+            });
+        }
+        setContentView(scroll);
+
+        List<String> perms = new ArrayList<>();
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            perms.add(android.Manifest.permission.RECORD_AUDIO);
+        }
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+            perms.add("android.permission.POST_NOTIFICATIONS");
+        }
+        if (!perms.isEmpty()) {
+            requestPermissions(perms.toArray(new String[0]), 1);
+        } else if (p.getBoolean(Prefs.RUNNING, false) && !RelayService.running) {
+            startRelay();
+        }
+        if (p.getString(Prefs.PASSWORD, "").isEmpty()) {
+            askPassword();
+        }
+    }
+
+    private void addUpdateButton(LinearLayout root) {
         Button update = new Button(this);
         update.setText("Mettre à jour (build " + Updater.installedBuild(this) + ")");
         update.setOnClickListener(v -> {
@@ -170,43 +224,6 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> update.setText("Mettre à jour : build " + latest + " disponible"));
             }
         }, "update-check").start();
-
-        Button copy = new Button(this);
-        copy.setText("Copier (stats + journal)");
-        copy.setOnClickListener(v -> {
-            String text = "AudioRelay Android\n" + devices.getText() + "\n\n" + (RelayService.running ? Native.status() : "Service arrêté.");
-            android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-            cm.setPrimaryClip(android.content.ClipData.newPlainText("AudioRelay", text));
-            Toast.makeText(this, "Copié", Toast.LENGTH_SHORT).show();
-        });
-        root.addView(copy);
-
-        status = new TextView(this);
-        status.setTypeface(Typeface.MONOSPACE);
-        status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        status.setTextIsSelectable(true);
-        status.setPadding(0, pad, 0, 0);
-        root.addView(status);
-
-        ScrollView scroll = new ScrollView(this);
-        scroll.addView(root);
-        setContentView(scroll);
-
-        List<String> perms = new ArrayList<>();
-        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            perms.add(android.Manifest.permission.RECORD_AUDIO);
-        }
-        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
-            perms.add("android.permission.POST_NOTIFICATIONS");
-        }
-        if (!perms.isEmpty()) {
-            requestPermissions(perms.toArray(new String[0]), 1);
-        } else if (p.getBoolean(Prefs.RUNNING, false) && !RelayService.running) {
-            startRelay();
-        }
-        if (p.getString(Prefs.PASSWORD, "").isEmpty()) {
-            askPassword();
-        }
     }
 
     @Override

@@ -93,11 +93,19 @@ jobs:
           distribution: temurin
           java-version: '17'
       - name: Build APK
-        run: scripts/build-apk.sh AudioRelay.apk
+        run: scripts/build-apk.sh AudioRelay.apk AudioRelay.aar
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Embed the library in a sample app
+        run: scripts/check-aar.sh AudioRelay.aar
       - uses: actions/upload-artifact@v4
         with:
-          name: AudioRelay.apk
-          path: AudioRelay.apk
+          name: android
+          path: |
+            AudioRelay.apk
+            AudioRelay.aar
+            AudioRelay-aar.txt
 
   build-windows:
     runs-on: windows-latest
@@ -137,5 +145,5 @@ jobs:
             --repo "${{ github.repository }}" \
             --target "${{ github.sha }}" \
             --title "AudioRelay build ${{ github.run_number }}" \
-            --notes "Automatic build of ${{ github.sha }}. Raspberry Pi 1/Zero: audiorelay-armv6, Pi 2/3 (32-bit): audiorelay-armv7, Pi 3/4/5 (64-bit): audiorelay-aarch64. Windows: AudioRelay.exe. Android receiver (replaces the Pi): AudioRelay.apk." \
+            --notes "Automatic build of ${{ github.sha }}. Raspberry Pi 1/Zero: audiorelay-armv6, Pi 2/3 (32-bit): audiorelay-armv7, Pi 3/4/5 (64-bit): audiorelay-aarch64. Windows: AudioRelay.exe. Android receiver (replaces the Pi): AudioRelay.apk; the same as a library for another app: AudioRelay.aar." \
             --latest
