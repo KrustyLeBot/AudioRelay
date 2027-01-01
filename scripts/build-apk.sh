@@ -75,10 +75,3 @@ echo '-keep class com.krustylebot.audiorelay.** { *; }' > "$L/proguard.txt"
 rm -f "$OUT_AAR"
 (cd "$L" && zip -q -r "$OUT_AAR" .)
 ls -l "$OUT_AAR"
-
-# What the Android part is made of: unchanged hash = nothing new for the host app.
-{
-  echo "build=$BUILD"
-  echo "android=$(git rev-parse HEAD:android HEAD:crates/android HEAD:crates/core HEAD:Cargo.lock HEAD:scripts/build-apk.sh HEAD:scripts/library-manifest.py | sha256sum | cut -c1-16)"
-} > "${OUT_AAR%.aar}-aar.txt"
-cat "${OUT_AAR%.aar}-aar.txt"

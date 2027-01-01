@@ -105,7 +105,6 @@ jobs:
           path: |
             AudioRelay.apk
             AudioRelay.aar
-            AudioRelay-aar.txt
 
   build-windows:
     runs-on: windows-latest

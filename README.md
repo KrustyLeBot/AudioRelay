@@ -377,7 +377,6 @@ say which side to update.
 | `audiorelay-aarch64` | Raspberry Pi 3, 4, 5, Zero 2 W (64-bit OS) |
 | `AudioRelay.apk` | Android 8.1+ phone (receiver instead of the Pi) |
 | `AudioRelay.aar` | The same receiver as a library, for another Android app |
-| `AudioRelay-aar.txt` | Build number, and a hash that only changes with the Android part |
 | `audiorelay-x86_64` | Any 64-bit Linux PC (testing) |
 
 ### Repository layout
