@@ -285,6 +285,7 @@ pub fn audio_thread(
     let mut chat_watch = StallWatch::new(now_us());
     // Chat underruns since the headset was opened or the last quiet 10 s.
     let mut chat_xruns: u32 = 0;
+    let mut chat_bursts = BurstWatch::default();
     let mut chat_restarts: u32 = 0;
     let mut mic_overruns: u32 = 0;
     let mut mic_fill = 0usize;
@@ -534,16 +535,17 @@ pub fn audio_thread(
                         dg.xr_chat += 1;
                         short_buffer += loop_on_time as u32;
                         chat_xruns += 1;
-                        // Seen on a NAS: dozens in a few seconds, then a
-                        // silent Chat for good although the stream looked
-                        // alive. Only closing it resets the USB interface.
-                        if chat_xruns == CHAT_XRUN_STORM {
-                            log(&format!("{chat_xruns} Chat underruns in a row: reopening the headset"));
-                            chat_restarts += 1;
-                            reopen = true;
-                        }
                     }
                     _ => {}
+                }
+                // Seen three times on a NAS: 74 to 1085 underruns in 10 s on
+                // Chat alone, then a silent Chat for good although the
+                // stream looked alive. Only closing it resets the USB
+                // interface.
+                if chat_bursts.step(now, chat_xruns) {
+                    log(&format!("{chat_xruns} Chat underruns in a row: reopening the headset"));
+                    chat_restarts += 1;
+                    reopen = true;
                 }
             }
             // What is queued right after the write: the next look shows
@@ -823,8 +825,30 @@ fn send_nowait(sock: &UdpSocket, buf: &[u8], to: std::net::SocketAddr) {
     }
 }
 
-/// Chat underruns within 10 s after which the headset is reopened.
-const CHAT_XRUN_STORM: u32 = 10;
+/// Decides when a burst of Chat underruns reopens the headset.
+#[derive(Default)]
+struct BurstWatch {
+    due: bool,
+    last: Option<u64>,
+}
+
+impl BurstWatch {
+    /// Underruns within 10 s that make a burst.
+    const COUNT: u32 = 10;
+    /// Reopening also cuts Game: not more often than this. A burst that
+    /// comes too early is remembered, as Chat may stay silent after it.
+    const REST_US: u64 = 10_000_000;
+
+    fn step(&mut self, now: u64, xruns: u32) -> bool {
+        self.due |= xruns >= Self::COUNT;
+        if !self.due || self.last.is_some_and(|t| now.saturating_sub(t) < Self::REST_US) {
+            return false;
+        }
+        self.due = false;
+        self.last = Some(now);
+        true
+    }
+}
 
 #[derive(Debug, PartialEq)]
 enum Stall {
@@ -859,6 +883,19 @@ impl StallWatch {
 #[cfg(test)]
 mod stall_tests {
     use super::*;
+
+    #[test]
+    fn a_burst_reopens_once_and_an_early_one_later() {
+        let s = 1_000_000;
+        let mut b = BurstWatch::default();
+        assert!(!b.step(0, 9));
+        assert!(b.step(s, 10));
+        assert!(!b.step(3 * s, 12));
+        // The burst is over, Chat may be silent: still reopened.
+        assert!(!b.step(10 * s, 0));
+        assert!(b.step(11 * s, 0));
+        assert!(!b.step(60 * s, 0));
+    }
 
     #[test]
     fn restarts_then_reopens_a_stuck_output() {
