@@ -273,9 +273,9 @@ output). Override per USB id in `/etc/audiorelay/profiles.conf`, for example
 ## Synology NAS
 
 The same program runs on a Synology NAS with DSM 7, with the dongle in one of
-its USB ports. It is installed over SSH, without Package Center. Status: the
-drivers were loaded by hand on a DS218play (DSM 7.4.1) and the Arctis 7 showed
-up; the service itself was only tested on an imitation (`scripts/nas-test.sh`).
+its USB ports. It is installed over SSH, without Package Center. Confirmed on a
+DS218play (DSM 7.4.1) with an Arctis 7. Not tried yet: an Intel NAS, a reboot,
+a DSM update. `scripts/nas-test.sh` checks the installer on an imitation.
 
 `uname -m` tells which file to take: `audiorelay-aarch64` or
 `audiorelay-x86_64`. With an administrator account, over SSH:
