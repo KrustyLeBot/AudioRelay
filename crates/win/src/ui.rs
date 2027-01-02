@@ -20,7 +20,14 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_UPDATE_DONE: u32 = WM_APP + 2;
+const WM_SHOW_STATS: u32 = WM_APP + 3;
 const TIMER_ID: usize = 1;
+/// Timer ticks (500 ms) between the wake-up and the audio devices: the USB
+/// headset needs a moment to come back.
+const WAKE_TICKS: u32 = 6;
+/// Same, when Windows never announced the wake-up: the timer only runs
+/// while the PC is awake, so this much running time means it is.
+const WAKE_TICKS_UNTOLD: u32 = 20;
 
 const ID_STATS: usize = 10;
 const ID_PAUSE: usize = 11;
@@ -68,6 +75,8 @@ struct Ctx {
     /// Receiver names behind the ids of the last menu shown.
     menu_receivers: Vec<String>,
     update_msg: Option<String>,
+    /// Timer ticks left before the audio devices reopen after a sleep.
+    wake_in: u32,
 }
 
 thread_local! {
@@ -436,7 +445,11 @@ fn refresh(ctx: &mut Ctx) {
         ctx.nid.hIcon = ctx.icons[color as usize];
     }
     unsafe {
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &ctx.nid);
+        // At logon the taskbar may not be ready for the first try: as long
+        // as the icon is not there, add it again.
+        if !Shell_NotifyIconW(NIM_MODIFY, &ctx.nid).as_bool() && Shell_NotifyIconW(NIM_ADD, &ctx.nid).as_bool() {
+            log("Tray icon added (it was missing)");
+        }
     }
     if !ctx.status_hwnd.is_invalid() && unsafe { IsWindowVisible(ctx.status_hwnd) }.as_bool() {
         let text = status_text(&app);
@@ -701,6 +714,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let a = &c.app.audio;
                     crate::util::log("Windows goes to sleep: closing the audio devices");
                     a.suspended.store(true, Ordering::Relaxed);
+                    a.woke_at.store(0, Ordering::Relaxed);
+                    c.wake_in = WAKE_TICKS_UNTOLD;
                     a.device_gen.fetch_add(1, Ordering::Relaxed);
                     // Windows waits for this message: give the audio threads
                     // the time to let go of the headset.
@@ -711,16 +726,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     std::thread::sleep(std::time::Duration::from_millis(150));
                 }),
                 0x12 => with_ctx(|c| {
-                    let app = c.app.clone();
-                    if app.audio.suspended.load(Ordering::Relaxed) {
-                        crate::util::log("Windows woke up: reopening the audio devices in 3 s");
-                        std::thread::spawn(move || {
-                            // The USB headset needs a moment to come back.
-                            std::thread::sleep(std::time::Duration::from_secs(3));
-                            app.audio.suspended.store(false, Ordering::Relaxed);
-                            app.audio.device_gen.fetch_add(1, Ordering::Relaxed);
-                            crate::util::log("Audio devices reopened after sleep");
-                        });
+                    let a = &c.app.audio;
+                    if a.suspended.load(Ordering::Relaxed) {
+                        log("Windows woke up: reopening the audio devices in 3 s");
+                        a.woke_at.store(now_us(), Ordering::Relaxed);
+                        c.wake_in = WAKE_TICKS;
                     }
                 }),
                 _ => None,
@@ -731,7 +741,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             on_command(hwnd, (wp.0 & 0xFFFF) as usize);
             LRESULT(0)
         }
+        WM_SHOW_STATS => {
+            show_status();
+            LRESULT(1)
+        }
         WM_TIMER => {
+            with_ctx(wake_step);
             with_ctx(refresh);
             first_run_checks();
             LRESULT(0)
@@ -770,6 +785,37 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+/// Counts down to the reopening of the audio devices after a sleep.
+fn wake_step(c: &mut Ctx) {
+    let a = &c.app.audio;
+    if !a.suspended.load(Ordering::Relaxed) {
+        return;
+    }
+    c.wake_in = c.wake_in.saturating_sub(1);
+    if c.wake_in > 0 {
+        return;
+    }
+    if a.woke_at.load(Ordering::Relaxed) == 0 {
+        log("No wake-up message from Windows; reopening anyway");
+        a.woke_at.store(now_us(), Ordering::Relaxed);
+    }
+    a.device_gen.fetch_add(1, Ordering::Relaxed);
+    a.suspended.store(false, Ordering::Relaxed);
+    log("Audio devices reopened after sleep");
+}
+
+/// Asks the AudioRelay that already runs to show its statistics window.
+/// Returns false when it does not answer.
+pub fn show_running_instance() -> bool {
+    unsafe {
+        let Ok(h) = FindWindowW(w!("AudioRelayTray"), None) else { return false };
+        // Lets it come to the front (we were just started by the user).
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let mut answer = 0usize;
+        SendMessageTimeoutW(h, WM_SHOW_STATS, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 5_000, Some(&mut answer)).0 != 0
+    }
+}
+
 /// Things to do once the UI runs: drivers check, renaming, welcome tip,
 /// password prompt.
 fn first_run_checks() {
@@ -777,8 +823,15 @@ fn first_run_checks() {
     let (missing_shown, welcome_shown, rename_tried) = with_ctx(|c| (c.missing_shown, c.welcome_shown, c.rename_tried)).unwrap();
 
     if !missing_shown {
-        with_ctx(|c| c.missing_shown = true);
         let m = devices::missing();
+        // At logon the Windows audio service may still be starting: no
+        // cable yet does not mean no driver.
+        static SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let waited = SINCE.get_or_init(std::time::Instant::now).elapsed().as_secs();
+        if (m.game || m.vbcable) && !app.first_run && waited < 30 {
+            return;
+        }
+        with_ctx(|c| c.missing_shown = true);
         if m.game {
             if ask_yes_no(
                 "AudioRelay a besoin de Virtual Audio Cable (câble virtuel rapide).\n\n\
@@ -1195,6 +1248,7 @@ pub fn run(app: Arc<App>) {
                 rename_tried: false,
                 menu_receivers: Vec::new(),
                 update_msg: None,
+                wake_in: 0,
             })
         });
         let _ = SetTimer(Some(hwnd), TIMER_ID, 500, None);

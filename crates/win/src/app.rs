@@ -11,7 +11,7 @@ use audiorelay_core::discovery::{self, Discovery};
 use audiorelay_core::proto::{self, AudioHeader, Stats};
 use audiorelay_core::spsc;
 use std::net::UdpSocket;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
@@ -267,8 +267,45 @@ fn set_qos(sock: &UdpSocket, dest: std::net::SocketAddrV4) {
 
 pub fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let elevated_setup = args.iter().any(|a| a == "--setup-devices");
-    crate::util::init_log(if elevated_setup { "audiorelay-setup" } else { "audiorelay" });
+    if args.iter().any(|a| a == "--setup-devices") {
+        crate::util::init_log("audiorelay-setup");
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let n = devices::rename_all();
+        log(&format!("Elevated setup renamed {n} endpoints"));
+        std::process::exit(0);
+    }
+
+    // Single instance (after an update the old one may still be exiting).
+    let name = wide("Local\\AudioRelay.SingleInstance");
+    let mut tries = if args.iter().any(|a| a == "--after-update") { 300 } else { 1 };
+    let _mutex = loop {
+        let m = unsafe { CreateMutexW(None, true, PCWSTR(name.as_ptr())) };
+        let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        if !exists {
+            break m;
+        }
+        tries -= 1;
+        if tries <= 0 {
+            // Launched by hand although it already runs (its icon is easy
+            // to miss): show the window of the running one.
+            if !ui::show_running_instance() {
+                ui::message_box("AudioRelay est déjà lancé mais ne répond pas. Redémarrez le PC.", true);
+            }
+            return;
+        }
+        // Close our handle, or the mutex would stay alive because of us.
+        if let Ok(h) = m {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(h);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    // Only now: a second launch must not rotate the logs of the running one.
+    crate::util::init_log("audiorelay");
+    std::panic::set_hook(Box::new(|i| log(&format!("PANIC: {i}"))));
     log(&format!("AudioRelay {} starting, args {:?}", audiorelay_core::version_string(), &args[1..]));
     // 1 ms timer resolution: the audio loops poll every millisecond.
     // Windows 11 ignores it (and may slow the process down with EcoQoS)
@@ -290,47 +327,19 @@ pub fn main() {
         log(&format!("Power throttling opt-out: {}", if r.is_ok() { "ok" } else { "refused" }));
     }
 
-    if elevated_setup {
-        unsafe {
-            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
-        }
-        let n = devices::rename_all();
-        log(&format!("Elevated setup renamed {n} endpoints"));
-        std::process::exit(0);
-    }
-
-    // Single instance (after an update the old one may still be exiting).
-    let name = wide("Local\\AudioRelay.SingleInstance");
-    let mut tries = if args.iter().any(|a| a == "--after-update") { 300 } else { 1 };
-    let _mutex = loop {
-        let m = unsafe { CreateMutexW(None, true, PCWSTR(name.as_ptr())) };
-        let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-        if !exists {
-            break m;
-        }
-        tries -= 1;
-        if tries <= 0 {
-            ui::message_box("AudioRelay est déjà lancé (icône près de l'horloge).", false);
-            return;
-        }
-        // Close our handle, or the mutex would stay alive because of us.
-        if let Ok(h) = m {
-            unsafe {
-                let _ = windows::Win32::Foundation::CloseHandle(h);
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    };
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
     let first_run = !Settings::exists();
-    let settings = Settings::load();
-    settings.save();
+    let mut settings = Settings::load();
     if first_run {
         settings::set_autostart(true);
     }
+    if settings::repair_autostart(&mut settings.cfg) {
+        ui::queue_note("Démarrage automatique réparé : AudioRelay se lancera avec Windows.".into());
+    }
+    settings.save();
 
     let sock = match UdpSocket::bind(("0.0.0.0", 0)) {
         Ok(s) => s,
@@ -354,6 +363,7 @@ pub fn main() {
         low_latency_cables: AtomicBool::new(settings.cfg.get_bool("low_latency_cables", true)),
         device_gen: AtomicU32::new(0),
         suspended: AtomicBool::new(false),
+        woke_at: AtomicU64::new(0),
     });
     let manual = settings.cfg.get("server").and_then(discovery::parse_manual);
     let discovery = Arc::new(Discovery::start());
@@ -475,13 +485,19 @@ pub fn run_elevated_setup() -> bool {
     }
 }
 
-/// Logs the audio figures every 10 s for the first two minutes, then every
-/// 5 minutes.
+/// Logs the audio figures every 10 s for the first two minutes (after the
+/// start and after each wake-up), then every 5 minutes.
 fn log_figures(a: Arc<audio::Shared>) {
     let pct = |v: u16| v as u32 * 100 / 32767;
     let mut n = 0u32;
+    let mut woke = 0u64;
     while !a.stop.load(Ordering::Relaxed) {
         audio::sleep_unless_stopped(&a, 10_000);
+        let w = a.woke_at.load(Ordering::Relaxed);
+        if w != woke {
+            woke = w;
+            n = 0;
+        }
         n += 1;
         if n > 12 && n % 30 != 0 {
             continue;
@@ -518,6 +534,13 @@ fn watch_defaults(a: Arc<audio::Shared>) {
     let mut last: Option<Vec<String>> = None;
     let mut last_cables: Option<Vec<String>> = None;
     while !a.stop.load(Ordering::Relaxed) {
+        if a.suspended.load(Ordering::Relaxed) {
+            // Windows may move its defaults while the devices come back:
+            // check them again after the wake-up.
+            last = None;
+            audio::sleep_unless_stopped(&a, 500);
+            continue;
+        }
         let eps = devices::list();
         let mut ids: Vec<String> = eps.iter().map(|e| e.id.clone()).collect();
         ids.sort();

@@ -50,7 +50,11 @@ pub fn init_log(name: &str) {
 }
 
 pub fn log(msg: &str) {
-    let line = format!("[{:>10.3}] {msg}\n", now_us() as f64 / 1e6);
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let line = format!(
+        "[{}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}] {msg}\n",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
+    );
     if let Some(m) = LOG.get() {
         if let Ok(mut g) = m.lock() {
             if let Some(f) = g.as_mut() {
