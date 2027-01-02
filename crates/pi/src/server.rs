@@ -918,7 +918,7 @@ pub fn run(settings: Settings) -> std::io::Result<()> {
 
     let mut cpu = sysinfo::CpuMeter::default();
     let mut last_detect = Instant::now() - Duration::from_secs(10);
-    let mut announced_missing = false;
+    let mut missing = String::new();
     let mut wifi_prev: Option<sysinfo::WifiStation> = None;
     let mut tick = 0u64;
     loop {
@@ -932,14 +932,15 @@ pub fn run(settings: Settings) -> std::io::Result<()> {
                     Ok(d) => {
                         shared.device_present.store(true, Ordering::Release);
                         let _ = tx.send(AudioCmd::Device(Box::new(d)));
-                        announced_missing = false;
+                        missing.clear();
                     }
                     Err(e) => log(&format!("Cannot open {} (hw:{}): {e}", h.name, h.card)),
                 },
                 None => {
-                    if !announced_missing {
-                        log("No USB headset found; waiting for one to be plugged in");
-                        announced_missing = true;
+                    let why = cards::explain_missing();
+                    if why != missing {
+                        log(&format!("No usable USB headset ({why}); waiting for one to be plugged in"));
+                        missing = why;
                     }
                 }
             }

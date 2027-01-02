@@ -47,7 +47,6 @@ Usage : audiorelay <commande>
 #[cfg(target_os = "linux")]
 fn main() {
     use audiorelay_core::auth;
-    use std::path::Path;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("help");
@@ -104,7 +103,7 @@ fn main() {
         }
         "devices" => {
             let profiles = std::fs::read_to_string(install::profiles_path()).unwrap_or_else(|_| cards::DEFAULT_PROFILES.to_string());
-            let cards_found = cards::list_usb_cards(Path::new("/proc/asound"));
+            let cards_found = cards::usb_cards();
             if cards_found.is_empty() {
                 println!("Aucune carte son USB détectée.");
             }

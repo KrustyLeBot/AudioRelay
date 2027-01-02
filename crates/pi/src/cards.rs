@@ -98,8 +98,24 @@ pub struct CardInfo {
     pub capture: Vec<u32>,
 }
 
-/// Lists USB cards from `/proc/asound`.
-pub fn list_usb_cards(root: &Path) -> Vec<CardInfo> {
+/// PCM devices of a card, from the names in `/dev/snd` (`pcmC0D1p`).
+fn pcm_nodes(dev: &Path, card: u32) -> (Vec<u32>, Vec<u32>) {
+    let (mut playback, mut capture) = (Vec::new(), Vec::new());
+    let prefix = format!("pcmC{card}D");
+    for e in std::fs::read_dir(dev).into_iter().flatten().flatten() {
+        let n = e.file_name().to_string_lossy().to_string();
+        let Some(rest) = n.strip_prefix(&prefix) else { continue };
+        if let Some(d) = rest.strip_suffix('p').and_then(|d| d.parse().ok()) {
+            playback.push(d);
+        } else if let Some(d) = rest.strip_suffix('c').and_then(|d| d.parse().ok()) {
+            capture.push(d);
+        }
+    }
+    (playback, capture)
+}
+
+/// Lists USB cards from `/proc/asound` (`root`) and `/dev/snd` (`dev`).
+pub fn list_usb_cards(root: &Path, dev: &Path) -> Vec<CardInfo> {
     let mut out = Vec::new();
     let Ok(text) = std::fs::read_to_string(root.join("cards")) else { return out };
     for line in text.lines() {
@@ -128,6 +144,11 @@ pub fn list_usb_cards(root: &Path) -> Vec<CardInfo> {
                     }
                 }
             }
+        }
+        // Kernels built without CONFIG_SND_VERBOSE_PROCFS have no pcm*
+        // directories there.
+        if playback.is_empty() && capture.is_empty() {
+            (playback, capture) = pcm_nodes(dev, idx);
         }
         playback.sort();
         capture.sort();
@@ -199,10 +220,36 @@ pub fn probe_output(card: u32, device: u32) -> Option<(u32, u32)> {
     Some(caps.channels)
 }
 
+pub fn usb_cards() -> Vec<CardInfo> {
+    list_usb_cards(Path::new("/proc/asound"), Path::new("/dev/snd"))
+}
+
+/// Why no headset is usable, for the log.
+pub fn explain_missing() -> String {
+    let cards = usb_cards();
+    if cards.is_empty() {
+        return "no USB sound card".into();
+    }
+    let mut v = Vec::new();
+    for c in &cards {
+        if c.playback.is_empty() {
+            v.push(format!("card {} ({}): no playback device", c.index, c.name));
+        }
+        for d in &c.playback {
+            let why = match alsa::probe(c.index, *d, Direction::Playback) {
+                Ok(_) => "ok".to_string(),
+                Err(e) => e.to_string(),
+            };
+            v.push(format!("{}: {why}", alsa::device_path(c.index, *d, Direction::Playback)));
+        }
+    }
+    v.join(", ")
+}
+
 /// Detects the first usable USB headset.
 pub fn detect(profiles_text: &str) -> Option<Headset> {
     let profiles = parse_profiles(profiles_text);
-    for card in list_usb_cards(Path::new("/proc/asound")) {
+    for card in usb_cards() {
         let c = card.index;
         let h = plan(&card, &profiles, &|d| probe_output(c, d), &|d| probe_mic(c, d));
         if h.is_some() {
@@ -281,8 +328,19 @@ mod tests {
             " 0 [ALSA           ]: bcm2835_alsa - bcm2835 ALSA\n                      bcm2835 ALSA\n 1 [Arctis7        ]: USB-Audio - SteelSeries Arctis 7\n                      SteelSeries SteelSeries Arctis 7 at usb-20980000.usb-1.2, full speed\n",
         )
         .unwrap();
-        let cards = list_usb_cards(&dir);
+        let cards = list_usb_cards(&dir, &dir.join("none"));
+        // Same card on a kernel without the pcm* directories.
+        for n in ["pcm0p", "pcm1p", "pcm0c"] {
+            std::fs::remove_dir(card.join(n)).unwrap();
+        }
+        let dev = dir.join("snd");
+        std::fs::create_dir_all(&dev).unwrap();
+        for n in ["controlC1", "pcmC1D0c", "pcmC1D0p", "pcmC1D1p", "pcmC10D3p", "timer"] {
+            std::fs::write(dev.join(n), "").unwrap();
+        }
+        let bare = list_usb_cards(&dir, &dev);
         std::fs::remove_dir_all(&dir).ok();
+        assert_eq!((&bare[0].playback, &bare[0].capture), (&vec![0, 1], &vec![0]));
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].index, 1);
         assert_eq!(cards[0].name, "SteelSeries Arctis 7");
