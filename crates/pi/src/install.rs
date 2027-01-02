@@ -1,16 +1,27 @@
 //! `audiorelay install | uninstall | update | tune | password`.
 
 use crate::beacons::{Listener, Signals};
+use crate::nas;
 use crate::server::log;
 use audiorelay_core::auth;
 use audiorelay_core::config::Config;
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const BIN_PATH: &str = "/usr/local/bin/audiorelay";
-pub const CONF_DIR: &str = "/etc/audiorelay";
-pub const CONF_PATH: &str = "/etc/audiorelay/audiorelay.conf";
+/// On a NAS everything but the unit is under /usr/local: DSM owns /etc and
+/// may rebuild it.
+pub fn conf_dir() -> &'static Path {
+    Path::new(if nas::is_nas() { "/usr/local/etc/audiorelay" } else { "/etc/audiorelay" })
+}
+fn conf_path() -> PathBuf {
+    conf_dir().join("audiorelay.conf")
+}
+pub fn profiles_path() -> PathBuf {
+    conf_dir().join("profiles.conf")
+}
 pub const UNIT_PATH: &str = "/etc/systemd/system/audiorelay.service";
 pub const NM_CONF_PATH: &str = "/etc/NetworkManager/conf.d/99-audiorelay-wifi-powersave.conf";
 pub const SERVICE_USER: &str = "audiorelay";
@@ -368,6 +379,8 @@ fn require_root() -> io::Result<()> {
     if unsafe { libc::geteuid() } != 0 {
         return Err(io::Error::other("cette commande doit être lancée avec sudo"));
     }
+    // Whatever the shell uses: the service must be able to reach its files.
+    unsafe { libc::umask(0o022) };
     Ok(())
 }
 
@@ -431,18 +444,22 @@ fn ask_password() -> io::Result<String> {
 }
 
 pub fn load_config() -> Config {
-    Config::load(Path::new(CONF_PATH))
+    Config::load(&conf_path())
 }
 
 fn save_config(c: &Config) -> io::Result<()> {
-    std::fs::create_dir_all(CONF_DIR)?;
-    std::fs::write(CONF_PATH, c.to_text(CONF_HEADER))?;
+    let path = conf_path();
+    std::fs::create_dir_all(conf_dir())?;
+    std::fs::write(&path, c.to_text(CONF_HEADER))?;
     // Readable by the service user only. It owns the file: the service
     // runs with the audio group, not with the user's own group, so a
     // root:<group> file was unreadable and the key was never loaded.
-    let _ = quiet("chown", &[SERVICE_USER, CONF_PATH]);
-    let _ = quiet("chmod", &["0600", CONF_PATH]);
-    Ok(())
+    if nas::is_nas() {
+        nas::chown(&path, nas::SERVICE_ID, nas::SERVICE_ID)?;
+    } else {
+        let _ = quiet("chown", &[SERVICE_USER, &path.to_string_lossy()]);
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
 }
 
 fn defaults(c: &mut Config) {
@@ -468,19 +485,85 @@ pub fn password() -> io::Result<()> {
     Ok(())
 }
 
+/// Copies the running binary to its final place.
+fn copy_binary() -> io::Result<()> {
+    let me = std::env::current_exe()?;
+    if me != Path::new(BIN_PATH) {
+        if let Some(dir) = Path::new(BIN_PATH).parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = format!("{BIN_PATH}.new");
+        std::fs::copy(&me, &tmp)?;
+        std::fs::rename(&tmp, BIN_PATH)?;
+    }
+    let _ = quiet("chmod", &["0755", BIN_PATH]);
+    println!("  ✓ binaire copié dans {BIN_PATH}");
+    Ok(())
+}
+
+/// Configuration files, and the password on a first install.
+fn configure() -> io::Result<()> {
+    let mut c = load_config();
+    defaults(&mut c);
+    if c.get("key").is_none() {
+        let p = ask_password()?;
+        c.set("key", auth::key_to_hex(&auth::derive_key(&p)));
+    } else {
+        println!("  ✓ mot de passe déjà configuré (pour le changer : sudo audiorelay password)");
+    }
+    save_config(&c)?;
+    let profiles = profiles_path();
+    if !profiles.exists() {
+        std::fs::write(&profiles, crate::cards::DEFAULT_PROFILES)?;
+    }
+    println!("  ✓ configuration dans {}", conf_dir().display());
+    Ok(())
+}
+
+/// Synology NAS: see `nas`. Writes the binary, the configuration folder and
+/// one systemd unit, nothing else.
+fn install_nas() -> io::Result<()> {
+    configure()?;
+    if nas::load_drivers() {
+        println!("  ✓ pilotes audio USB de DSM chargés (rechargés à chaque démarrage)");
+    } else {
+        println!("  ✗ pilote audio USB non chargé : le casque ne sera pas détecté");
+    }
+    std::fs::write(UNIT_PATH, nas::UNIT)?;
+    run_cmd("systemctl", &["daemon-reload"]);
+    if !run_cmd("systemctl", &["enable", "audiorelay"]) || !run_cmd("systemctl", &["restart", "audiorelay"]) {
+        return Err(io::Error::other("le service n'a pas pu être démarré (systemctl)"));
+    }
+    println!("  ✓ service « audiorelay » activé et démarré");
+    println!();
+    println!("Terminé. État : {BIN_PATH} status    Journal : sudo journalctl -u audiorelay -n 50");
+    println!("Si le pare-feu de DSM est actif, autorisez le port UDP {}.", load_config().get_or("port", 47800u16));
+    Ok(())
+}
+
+fn uninstall_nas() {
+    // Two calls: DSM's systemctl is too old for `disable --now`.
+    let _ = quiet("systemctl", &["stop", "audiorelay"]);
+    let _ = quiet("systemctl", &["disable", "audiorelay"]);
+    for p in [UNIT_PATH, BIN_PATH] {
+        let _ = std::fs::remove_file(p);
+    }
+    for d in [conf_dir(), Path::new("/run/audiorelay")] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+    let _ = quiet("systemctl", &["daemon-reload"]);
+    println!("AudioRelay est désinstallé. Les pilotes audio partiront au prochain redémarrage du NAS.");
+}
+
 pub fn install() -> io::Result<()> {
     require_root()?;
     println!("Installation d'AudioRelay ({})", audiorelay_core::version_string());
 
-    // 1. Binary.
-    let me = std::env::current_exe()?;
-    if me != Path::new(BIN_PATH) {
-        let tmp = format!("{BIN_PATH}.new");
-        std::fs::copy(&me, &tmp)?;
-        std::fs::rename(&tmp, BIN_PATH)?;
-        let _ = quiet("chmod", &["0755", BIN_PATH]);
+    copy_binary()?;
+
+    if nas::is_nas() {
+        return install_nas();
     }
-    println!("  ✓ binaire copié dans {BIN_PATH}");
 
     // 2. Service user, member of `audio`.
     if !quiet("id", &[SERVICE_USER]) {
@@ -492,21 +575,7 @@ pub fn install() -> io::Result<()> {
     }
     println!("  ✓ utilisateur système « {SERVICE_USER} » dans le groupe audio");
 
-    // 3. Configuration and password.
-    let mut c = load_config();
-    defaults(&mut c);
-    if c.get("key").is_none() {
-        let p = ask_password()?;
-        c.set("key", auth::key_to_hex(&auth::derive_key(&p)));
-    } else {
-        println!("  ✓ mot de passe déjà configuré (pour le changer : sudo audiorelay password)");
-    }
-    save_config(&c)?;
-    let profiles = Path::new(crate::cards::PROFILES_PATH);
-    if !profiles.exists() {
-        std::fs::write(profiles, crate::cards::DEFAULT_PROFILES)?;
-    }
-    println!("  ✓ configuration dans {CONF_DIR}");
+    configure()?;
 
     // 4. Wi-Fi power saving off (persistent) and CPU governor.
     if Path::new("/etc/NetworkManager/conf.d").exists() {
@@ -531,13 +600,17 @@ pub fn install() -> io::Result<()> {
 
 pub fn uninstall() -> io::Result<()> {
     require_root()?;
+    if nas::is_nas() {
+        uninstall_nas();
+        return Ok(());
+    }
     let _ = quiet("systemctl", &["disable", "--now", "audiorelay"]);
     let _ = quiet("systemctl", &["disable", "--now", "audiorelay-roam"]);
     let _ = quiet("iw", &["dev", AWAKE_IFACE, "del"]);
     for p in [UNIT_PATH, ROAM_UNIT_PATH, NM_CONF_PATH, BIN_PATH] {
         let _ = std::fs::remove_file(p);
     }
-    let _ = std::fs::remove_dir_all(CONF_DIR);
+    let _ = std::fs::remove_dir_all(conf_dir());
     let _ = quiet("systemctl", &["daemon-reload"]);
     let _ = quiet("userdel", &[SERVICE_USER]);
     println!("AudioRelay est désinstallé.");
@@ -547,6 +620,9 @@ pub fn uninstall() -> io::Result<()> {
 /// Applied at every service start (as root): Wi-Fi power save off on all
 /// wireless interfaces, CPU governor `performance`.
 pub fn tune(verbose: bool) {
+    if nas::is_nas() {
+        return;
+    }
     install_roam_unit();
     for iface in crate::sysinfo::wireless_ifaces() {
         let ok = quiet("iw", &["dev", &iface, "set", "power_save", "off"]) || quiet("iwconfig", &[&iface, "power", "off"]);
@@ -583,11 +659,13 @@ pub fn update() -> io::Result<()> {
     println!("Nouvelle version : {}", String::from_utf8_lossy(&out.stdout).trim());
     // The unit may have changed between versions: rewrite it.
     if Path::new(UNIT_PATH).exists() {
-        std::fs::write(UNIT_PATH, UNIT)?;
+        std::fs::write(UNIT_PATH, if nas::is_nas() { nas::UNIT } else { UNIT })?;
         run_cmd("systemctl", &["daemon-reload"]);
     }
     run_cmd("systemctl", &["restart", "audiorelay"]);
-    install_roam_unit();
+    if !nas::is_nas() {
+        install_roam_unit();
+    }
     println!("Service redémarré.");
     Ok(())
 }

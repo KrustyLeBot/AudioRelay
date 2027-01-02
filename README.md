@@ -21,6 +21,7 @@ Discord and never touch again, even when the Pi is off.
 - `audiorelay` (Raspberry Pi, Linux): systemd service. Receives the audio,
   plays it on the dongle through ALSA directly, captures the dongle's
   microphone and sends it back to every connected PC.
+  It also runs on a Synology NAS (see [Synology NAS](#synology-nas)).
 - `AudioRelay.apk` (Android, optional): the same receiver as an app, for a
   phone with the dongle plugged in through a USB OTG adapter. Use it instead
   of the Pi (see [Android phone](#android-phone-audiorelayapk)).
@@ -269,6 +270,45 @@ output). Override per USB id in `/etc/audiorelay/profiles.conf`, for example
 `1038:12ad = game:1 chat:0 mic:0`. `audiorelay devices` shows what was found
 (`aplay -l` and `arecord -l` show the raw ALSA view).
 
+## Synology NAS
+
+The same program runs on a Synology NAS with DSM 7, with the dongle in one of
+its USB ports. It is installed over SSH, without Package Center. Status: the
+drivers were loaded by hand on a DS218play (DSM 7.4.1) and the Arctis 7 showed
+up; the service itself was only tested on an imitation (`scripts/nas-test.sh`).
+
+`uname -m` tells which file to take: `audiorelay-aarch64` or
+`audiorelay-x86_64`. With an administrator account, over SSH:
+
+```
+sudo mkdir -p /usr/local/bin
+sudo curl -fL -o /usr/local/bin/audiorelay https://github.com/KrustyLeBot/AudioRelay/releases/latest/download/audiorelay-aarch64
+sudo chmod 755 /usr/local/bin/audiorelay
+sudo /usr/local/bin/audiorelay install
+```
+
+The other commands are the same as on the Pi, with the full path:
+`sudo /usr/local/bin/audiorelay status | update | password | uninstall`. Logs:
+`sudo journalctl -u audiorelay -n 50`. If the DSM firewall is on, allow UDP
+47800.
+
+What differs from the Pi:
+
+- DSM ships the USB audio drivers in `/lib/modules` but does not load them: the
+  service does it at every start. They always match the installed DSM.
+- It writes three things: `/usr/local/bin/audiorelay`,
+  `/usr/local/etc/audiorelay/` and the unit
+  `/etc/systemd/system/audiorelay.service`. `uninstall` removes them; the
+  drivers stay in memory until the next reboot.
+- No account is created. A small root process loads the drivers and shares the
+  sound devices; the part that talks to the network runs without privileges,
+  under the numeric id 47800.
+- The Wi-Fi helper and the CPU governor change are left out.
+- A DSM update may remove the unit. If the service is gone after an update, run
+  `install` again (the password is kept if its folder is still there).
+- It announces itself as `audiorelay-<NAS name>`, as DSM already uses the plain
+  name.
+
 ## Android phone: `AudioRelay.apk`
 
 The phone plays the receiver's role: plug the headset dongle into the phone
@@ -374,10 +414,10 @@ say which side to update.
 | `AudioRelay.exe` | Windows 10/11 x64 |
 | `audiorelay-armv6` | Raspberry Pi 1, Zero (32-bit OS) |
 | `audiorelay-armv7` | Raspberry Pi 2, 3, Zero 2 W (32-bit OS) |
-| `audiorelay-aarch64` | Raspberry Pi 3, 4, 5, Zero 2 W (64-bit OS) |
+| `audiorelay-aarch64` | Raspberry Pi 3, 4, 5, Zero 2 W (64-bit OS); ARM Synology NAS |
 | `AudioRelay.apk` | Android 8.1+ phone (receiver instead of the Pi) |
 | `AudioRelay.aar` | The same receiver as a library, for another Android app |
-| `audiorelay-x86_64` | Any 64-bit Linux PC (testing) |
+| `audiorelay-x86_64` | Intel/AMD Synology NAS; any 64-bit Linux PC (testing) |
 
 ### Repository layout
 
@@ -387,7 +427,7 @@ crates/pi     Raspberry Pi server: raw ALSA, headset detection, service, install
 crates/win    Windows app: WASAPI capture/playback, VB-Audio devices, local mode, tray UI
 crates/android native part of the Android receiver: AAudio, JNI, engine simulator
 android/      Android app (Java UI and service, manifest, test signing key)
-scripts/      end-to-end latency test, APK build
+scripts/      end-to-end latency test, NAS imitation test, APK build
 ```
 
 ---

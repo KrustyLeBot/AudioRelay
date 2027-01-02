@@ -13,8 +13,6 @@ use crate::alsa::{self, Direction};
 use audiorelay_core::proto::SAMPLE_RATE;
 use std::path::Path;
 
-pub const PROFILES_PATH: &str = "/etc/audiorelay/profiles.conf";
-
 pub const DEFAULT_PROFILES: &str = "\
 # AudioRelay headset profiles.
 #

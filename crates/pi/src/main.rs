@@ -1,4 +1,4 @@
-//! `audiorelay`: AudioRelay server for the Raspberry Pi.
+//! `audiorelay`: AudioRelay server for the Raspberry Pi and Synology NAS.
 
 #[cfg(target_os = "linux")]
 mod alsa;
@@ -12,6 +12,8 @@ mod fakepc;
 mod mixer;
 #[cfg(target_os = "linux")]
 mod install;
+#[cfg(target_os = "linux")]
+mod nas;
 #[cfg(target_os = "linux")]
 mod server;
 #[cfg(target_os = "linux")]
@@ -58,8 +60,11 @@ fn main() {
             let key = c.get("key").and_then(auth::key_from_hex).or_else(|| {
                 std::env::var("AUDIORELAY_PASSWORD").ok().filter(|p| !p.is_empty()).map(|p| auth::derive_key(&p))
             });
-            let profiles = std::fs::read_to_string(cards::PROFILES_PATH).unwrap_or_else(|_| cards::DEFAULT_PROFILES.to_string());
-            let name = c.get("name").map(|s| s.to_string()).unwrap_or_else(sysinfo::hostname);
+            let profiles = std::fs::read_to_string(install::profiles_path()).unwrap_or_else(|_| cards::DEFAULT_PROFILES.to_string());
+            let name = c.get("name").map(|s| s.to_string()).unwrap_or_else(|| {
+                let h = sysinfo::hostname();
+                if nas::is_nas() { nas::network_name(&h) } else { h }
+            });
             let settings = server::Settings {
                 key,
                 port: opt("--port").and_then(|p| p.parse().ok()).unwrap_or_else(|| c.get_or("port", audiorelay_core::proto::DEFAULT_PORT)),
@@ -74,6 +79,7 @@ fn main() {
             };
             server::run(settings)
         }
+        "nas-run" => nas::run(&args[1..]),
         "install" => install::install(),
         "uninstall" => install::uninstall(),
         "update" => install::update(),
@@ -97,7 +103,7 @@ fn main() {
             Ok(())
         }
         "devices" => {
-            let profiles = std::fs::read_to_string(cards::PROFILES_PATH).unwrap_or_else(|_| cards::DEFAULT_PROFILES.to_string());
+            let profiles = std::fs::read_to_string(install::profiles_path()).unwrap_or_else(|_| cards::DEFAULT_PROFILES.to_string());
             let cards_found = cards::list_usb_cards(Path::new("/proc/asound"));
             if cards_found.is_empty() {
                 println!("Aucune carte son USB détectée.");
