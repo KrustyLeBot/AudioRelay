@@ -276,6 +276,7 @@ pub fn audio_thread(
     let mut dg_at = now_us();
     let mut dg_prev_loop = 0u64;
     let mut dg_prev_delay = -1i64;
+    let mut chat_watch = StallWatch::new(now_us());
     let mut mic_overruns: u32 = 0;
     let mut mic_fill = 0usize;
     let mut mic_seq: u32 = 0;
@@ -320,6 +321,7 @@ pub fn audio_thread(
                     if let Some(c) = &d.chat {
                         c.prefill();
                     }
+                    chat_watch = StallWatch::new(now_us());
                     xrun_seen = short_buffer;
                     xrun_window = now_us();
                     shared.device_present.store(true, Ordering::Release);
@@ -470,7 +472,7 @@ pub fn audio_thread(
 
         // 5. Write to the headset.
         let mut lost_device = false;
-        let mut grow_buffer = false;
+        let mut reopen = false;
         if let Some(d) = &dev {
             let has_chat = d.chat.is_some();
             if !has_chat {
@@ -495,7 +497,24 @@ pub fn audio_thread(
             if let Some(c) = &d.chat {
                 chat_lim.process(&chat_acc[..period], &mut chat_mix[..period], 1);
                 let n = to_device(&chat_mix[..period], 1, c.channels as usize, &mut dev_out);
-                match c.write(&dev_out[..n]) {
+                let wrote = c.write(&dev_out[..n]);
+                // The Chat output has no clock role: if its stream stops
+                // taking sound, every write just says "full" and only
+                // Chat goes silent.
+                match chat_watch.step(now, matches!(wrote, Ok(n) if n > 0)) {
+                    Stall::No => {}
+                    Stall::Restart => {
+                        log(&format!("Chat output stuck for 1 s (queue {:?} of {} frames): restarting it", c.delay(), c.buffer));
+                        if let Err(e) = c.recover() {
+                            log(&format!("Cannot restart the Chat output: {e}"));
+                        }
+                    }
+                    Stall::Reopen => {
+                        log("Chat output stuck again: reopening the headset");
+                        reopen = true;
+                    }
+                }
+                match wrote {
                     Err(XferError::Fatal(_)) => lost_device = true,
                     Err(XferError::Xrun) => {
                         underruns += 1;
@@ -543,7 +562,7 @@ pub fn audio_thread(
                 if extra < 2 {
                     shared.extra_periods.store(extra + 1, Ordering::Relaxed);
                     log(&format!("Output underruns ({underruns} so far): reopening with a buffer of {} periods", d.game.buffer / d.game.period.max(1) + 1));
-                    grow_buffer = true;
+                    reopen = true;
                 } else if now_x.saturating_sub(xrun_logged) >= 60_000_000 {
                     xrun_logged = now_x;
                     log(&format!("Output underruns ({underruns} so far): buffer already at its maximum, {} frames", d.game.buffer));
@@ -643,7 +662,7 @@ pub fn audio_thread(
         }
         if lost_device {
             drop_device(&mut dev, &shared, "Headset unplugged or failed");
-        } else if grow_buffer {
+        } else if reopen {
             drop_device(&mut dev, &shared, "Reopening the output");
         }
 
@@ -772,6 +791,56 @@ fn send_nowait(sock: &UdpSocket, buf: &[u8], to: std::net::SocketAddr) {
             &sa as *const libc::sockaddr_in as *const libc::sockaddr,
             std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
         );
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Stall {
+    No,
+    Restart,
+    Reopen,
+}
+
+/// Notices an output that accepts no more sound: restart it after a second,
+/// reopen the whole headset if it is stuck again within ten.
+struct StallWatch {
+    last_ok: u64,
+    restarted: Option<u64>,
+}
+
+impl StallWatch {
+    fn new(now: u64) -> StallWatch {
+        StallWatch { last_ok: now, restarted: None }
+    }
+    fn step(&mut self, now: u64, accepted: bool) -> Stall {
+        if accepted {
+            self.last_ok = now;
+        }
+        if now.saturating_sub(self.last_ok) < 1_000_000 {
+            return Stall::No;
+        }
+        self.last_ok = now;
+        if self.restarted.replace(now).is_some_and(|t| now - t < 10_000_000) { Stall::Reopen } else { Stall::Restart }
+    }
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use super::*;
+
+    #[test]
+    fn restarts_then_reopens_a_stuck_output() {
+        let s = 1_000_000;
+        let mut w = StallWatch::new(0);
+        assert_eq!(w.step(s - 1, true), Stall::No);
+        assert_eq!(w.step(2 * s - 2, false), Stall::No);
+        assert_eq!(w.step(2 * s, false), Stall::Restart);
+        assert_eq!(w.step(2 * s + 1, false), Stall::No);
+        assert_eq!(w.step(3 * s, false), Stall::Reopen);
+        let mut w = StallWatch::new(0);
+        assert_eq!(w.step(s, false), Stall::Restart);
+        assert_eq!(w.step(20 * s, true), Stall::No);
+        assert_eq!(w.step(21 * s, false), Stall::Restart);
     }
 }
 
