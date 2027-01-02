@@ -62,6 +62,11 @@ PC side
   line comes out with blocks played out of place (measured with a sine: 22
   glitches per second at a 3 ms period, none with the ordinary 10 ms stream),
   which is heard as crackling. It costs about 10 ms of microphone latency.
+- That stream carries `AUDCLNT_STREAMFLAGS_PREVENT_LOOPBACK_CAPTURE`: a
+  full-screen share in Discord records every sound of the PC except its own,
+  on all outputs, and would otherwise send the voice a second time. Measured
+  with a sine on a real PC: gone from such a capture (-14 dB to the noise
+  floor), unchanged on the cable's recording side (same level, no glitch).
 
 Network
 - UDP, PCM 16-bit 48 kHz, 3 channels upstream (Game L, Game R, Chat mono,
