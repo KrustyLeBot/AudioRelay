@@ -18,6 +18,8 @@ mod nas;
 mod server;
 #[cfg(target_os = "linux")]
 mod sysinfo;
+#[cfg(target_os = "linux")]
+mod tone;
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -35,6 +37,7 @@ Usage : audiorelay <commande>
   status      état : casque détecté, PC connectés, latence, Wi-Fi, CPU
   password    change le mot de passe (sudo)
   devices     liste les cartes son USB et l'acheminement choisi
+  tone        joue des bips sur Game puis Chat (arrêter le service avant)
   uninstall   supprime le service et la configuration (sudo)
   version     affiche la version
 
@@ -124,6 +127,10 @@ fn main() {
                 None => println!("Aucun casque utilisable (ou carte occupée par le service : sudo systemctl stop audiorelay)."),
             }
             Ok(())
+        }
+        "tone" => {
+            let profiles = std::fs::read_to_string(install::profiles_path()).unwrap_or_else(|_| cards::DEFAULT_PROFILES.to_string());
+            tone::run(&profiles)
         }
         "fakepc" => fakepc::run(fakepc::Options {
             server: opt("--server"),
