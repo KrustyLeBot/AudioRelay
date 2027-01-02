@@ -156,7 +156,9 @@ fn run(shared: Arc<Shared>, renderer: Box<Renderer>, stop: Arc<AtomicBool>) {
             c.lost.store(false, Ordering::Relaxed);
             let dev = DEVICES.lock().unwrap().clone().unwrap_or_default();
             opened_gen = gen;
-            if let Err(e) = open_all(&mut st, c, ctx_ptr, &dev, &shared) {
+            let opened = open_all(&mut st, c, ctx_ptr, &dev, &shared);
+            shared.headset.store(opened.is_ok() && dev.out_id > 0, Ordering::Relaxed);
+            if let Err(e) = opened {
                 log(&format!("Ouverture audio impossible : {e}"));
                 shared.streams.lock().unwrap().error = e;
                 close_all(&mut st, &shared);

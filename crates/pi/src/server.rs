@@ -1061,7 +1061,6 @@ pub fn run(settings: Settings) -> std::io::Result<()> {
     let beacon = UdpSocket::bind(("0.0.0.0", 0))?;
     beacon.set_broadcast(true).ok();
     let mut bbuf = [0u8; 300];
-    let blen = proto::write_beacon(&mut bbuf, settings.port, &settings.name);
 
     let mut cpu = sysinfo::CpuMeter::default();
     let mut last_detect = Instant::now() - Duration::from_secs(10);
@@ -1069,6 +1068,8 @@ pub fn run(settings: Settings) -> std::io::Result<()> {
     let mut wifi_prev: Option<sysinfo::WifiStation> = None;
     let mut tick = 0u64;
     loop {
+        // Tells whether a headset is here: PCs prefer such a receiver.
+        let blen = proto::write_beacon(&mut bbuf, settings.port, &settings.name, shared.device_present.load(Ordering::Acquire));
         let _ = beacon.send_to(&bbuf[..blen], ("255.255.255.255", proto::BEACON_PORT));
         // Hotplug: look for a headset when none is open.
         if !settings.null_audio && !shared.device_present.load(Ordering::Acquire) && last_detect.elapsed() >= Duration::from_secs(1) {

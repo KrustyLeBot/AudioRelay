@@ -32,7 +32,7 @@ struct Collected {
     mic_packets: u64,
 }
 
-struct H(Arc<Mutex<Collected>>, bool);
+struct H(Arc<Mutex<Collected>>, bool, Option<Arc<Discovery>>, Arc<Link>);
 
 impl Handler for H {
     fn on_mic(&mut self, _h: &AudioHeader, _p: &[u8], _a: u64) {
@@ -54,6 +54,10 @@ impl Handler for H {
                 s.packets_lost,
                 s.packets_late
             );
+        }
+        if let Some(f) = self.2.as_ref().and_then(|d| d.leave_for(!s.headset.is_empty())) {
+            println!("MOVE {}", f.name);
+            self.3.reconnect.store(true, Ordering::Relaxed);
         }
         self.0.lock().unwrap().reports.push(s);
     }
@@ -146,9 +150,9 @@ pub fn run(o: Options) -> std::io::Result<()> {
     let net = {
         let link = link.clone();
         let stop = stop.clone();
-        let mut h = H(data.clone(), o.json);
+        let disc = if manual.is_none() { Some(Arc::new(Discovery::start())) } else { None };
+        let mut h = H(data.clone(), o.json, disc.clone(), link.clone());
         std::thread::spawn(move || {
-            let disc = if manual.is_none() { Some(Discovery::start()) } else { None };
             let cfg = ClientConfig { client_id: client::new_client_id(), name: "fakepc".into(), manual };
             client::run(
                 link,

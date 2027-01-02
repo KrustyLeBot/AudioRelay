@@ -15,6 +15,8 @@ pub struct Found {
     /// Protocol version announced by the Pi (beacon only; 0 = unknown).
     pub proto: u8,
     pub via: &'static str,
+    /// Headset plugged into it (None: mDNS, or receiver too old to tell).
+    pub headset: Option<bool>,
     pub at: Instant,
 }
 
@@ -27,7 +29,15 @@ struct Seen {
     list: Vec<Found>,
     /// Name of the receiver the user chose (None: any).
     preferred: Option<String>,
+    /// Receiver last handed out by `current` (None with a fixed address).
+    given: Option<SocketAddrV4>,
+    /// Since when the connected receiver has had no headset.
+    bare_since: Option<Instant>,
 }
+
+/// The connected receiver must be without headset for this long before
+/// another one is preferred: it may just be reopening it.
+const BARE_DELAY: Duration = Duration::from_secs(3);
 
 impl Seen {
     fn insert(&mut self, f: Found) {
@@ -48,8 +58,27 @@ impl Seen {
         let v = self.alive();
         match &self.preferred {
             Some(p) => v.into_iter().find(|e| e.name.eq_ignore_ascii_case(p)),
-            None => v.into_iter().next(),
+            // `min_by_key` keeps the first by name among equals.
+            None => v.into_iter().min_by_key(|e| match e.headset {
+                Some(true) => 0,
+                None => 1,
+                Some(false) => 2,
+            }),
         }
+    }
+    fn leave_for(&mut self, has_headset: bool, now: Instant) -> Option<Found> {
+        if has_headset || self.preferred.is_some() {
+            self.bare_since = None;
+            return None;
+        }
+        let since = *self.bare_since.get_or_insert(now);
+        if now.duration_since(since) < BARE_DELAY {
+            return None;
+        }
+        let given = self.given?;
+        let to = self.pick().filter(|f| f.headset == Some(true) && f.addr != given)?;
+        self.bare_since = None;
+        Some(to)
     }
 }
 
@@ -95,7 +124,7 @@ impl Discovery {
                                         let mut f = found.lock().unwrap();
                                         // A beacon for the same receiver is fresher news.
                                         if !f.list.iter().any(|e| e.via == "broadcast" && e.name.eq_ignore_ascii_case(&name) && e.at.elapsed() < BEACON_TTL) {
-                                            f.insert(Found { addr: SocketAddrV4::new(ip, s.port), name, proto: 0, via: "mDNS", at: Instant::now() });
+                                            f.insert(Found { addr: SocketAddrV4::new(ip, s.port), name, proto: 0, via: "mDNS", headset: None, at: Instant::now() });
                                         }
                                     }
                                 }
@@ -112,9 +141,22 @@ impl Discovery {
     }
 
     /// The receiver to connect to: the one the user chose when it is
-    /// there, otherwise (no choice made) the first one by name.
+    /// there, otherwise (no choice made) one with a headset plugged in, then
+    /// the first one by name.
     pub fn current(&self) -> Option<Found> {
-        self.found.lock().unwrap().pick()
+        let mut s = self.found.lock().unwrap();
+        let f = s.pick();
+        if let Some(f) = &f {
+            s.given = Some(f.addr);
+        }
+        f
+    }
+
+    /// To call with each statistics packet of the connected receiver: tells
+    /// when to leave it because it has no headset and another receiver has
+    /// one. Never when the user chose the receiver.
+    pub fn leave_for(&self, has_headset: bool) -> Option<Found> {
+        self.found.lock().unwrap().leave_for(has_headset, Instant::now())
     }
 
     /// Every receiver seen lately, sorted by name.
@@ -168,9 +210,9 @@ fn beacon_listener(found: Arc<Mutex<Seen>>, stop: Arc<AtomicBool>) {
         if h.kind != Kind::Beacon as u8 {
             continue;
         }
-        let Ok((ver, port, name)) = proto::read_beacon(&mut r) else { continue };
+        let Ok((ver, port, name, headset)) = proto::read_beacon(&mut r) else { continue };
         let IpAddr::V4(ip) = from.ip() else { continue };
-        found.lock().unwrap().insert(Found { addr: SocketAddrV4::new(ip, port), name: name.to_string(), proto: ver, via: "broadcast", at: Instant::now() });
+        found.lock().unwrap().insert(Found { addr: SocketAddrV4::new(ip, port), name: name.to_string(), proto: ver, via: "broadcast", headset, at: Instant::now() });
     }
 }
 
@@ -193,7 +235,7 @@ mod seen_tests {
     use super::*;
 
     fn found(name: &str, last: u8) -> Found {
-        Found { addr: SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, last), 47800), name: name.into(), proto: 1, via: "broadcast", at: Instant::now() }
+        Found { addr: SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, last), 47800), name: name.into(), proto: 1, via: "broadcast", headset: None, at: Instant::now() }
     }
 
     #[test]
@@ -208,5 +250,44 @@ mod seen_tests {
         assert_eq!(s.pick().unwrap().addr.ip().octets()[3], 4);
         s.preferred = Some("absent".into());
         assert!(s.pick().is_none());
+    }
+
+    #[test]
+    fn headset_first() {
+        let mut s = Seen::default();
+        s.insert(Found { headset: Some(false), ..found("nas", 2) });
+        s.insert(found("old", 3));
+        assert_eq!(s.pick().unwrap().name, "old");
+        s.insert(Found { headset: Some(true), ..found("phone", 4) });
+        assert_eq!(s.pick().unwrap().name, "phone");
+        // The user's choice wins.
+        s.preferred = Some("nas".into());
+        assert_eq!(s.pick().unwrap().name, "nas");
+    }
+
+    #[test]
+    fn leaves_a_receiver_without_headset() {
+        let mut s = Seen::default();
+        let t = Instant::now();
+        let later = t + BARE_DELAY;
+        s.insert(Found { headset: Some(false), ..found("nas", 2) });
+        s.given = s.pick().map(|f| f.addr);
+        // Nowhere better to go.
+        assert!(s.leave_for(false, t).is_none());
+        assert!(s.leave_for(false, later).is_none());
+        // The headset moves to the phone.
+        s.insert(Found { headset: Some(true), ..found("phone", 4) });
+        assert_eq!(s.leave_for(false, later).unwrap().name, "phone");
+        // A headset that comes back in time keeps the connection.
+        assert!(s.leave_for(false, t).is_none());
+        assert!(s.leave_for(true, later).is_none());
+        assert!(s.leave_for(false, later).is_none());
+        // Never away from the user's choice, nor to the same receiver.
+        s.preferred = Some("nas".into());
+        assert!(s.leave_for(false, later + BARE_DELAY).is_none());
+        s.preferred = None;
+        s.given = s.pick().map(|f| f.addr);
+        assert!(s.leave_for(false, t).is_none());
+        assert!(s.leave_for(false, later).is_none());
     }
 }

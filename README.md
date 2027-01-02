@@ -178,7 +178,8 @@ One exe, no installer.
 - Tooltip: `AudioRelay : 9 ms`. Menu (French): connection state, latency,
   detected headset, *Statistiques…*, *Pause*, *Démarrage automatique*,
   *Mot de passe du récepteur…*, *Récepteur* (which one, when several are
-  found), *Compression du son*, help for the Windows/Discord settings,
+  found; automatic = the one the headset is plugged into, and the PC follows
+  the headset about 3 s after it moves to another receiver), *Compression du son*, help for the Windows/Discord settings,
   *Reconfigurer (câbles et Windows)*, *Redémarrer le récepteur*,
   *Rechercher une mise à jour*, log, *Quitter*.
 - The statistics window has *Copier (stats + journal)*, *Mettre à jour*,

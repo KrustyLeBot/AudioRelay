@@ -543,15 +543,18 @@ pub fn write_bye(buf: &mut [u8], session: u32) -> usize {
 
 // ---------------------------------------------------------------------------
 // Beacon (frozen layout): header, server protocol u8, port u16, name.
+// Since the headset flag: one more byte (0 = no headset, 1 = headset), which
+// older PCs ignore and older receivers do not send.
 
-pub fn write_beacon(buf: &mut [u8], port: u16, name: &str) -> usize {
+pub fn write_beacon(buf: &mut [u8], port: u16, name: &str, headset: bool) -> usize {
     let mut w = Writer::new(buf);
-    w.header(Kind::Beacon, 0).u8(PROTOCOL_VERSION).u16(port).str(name);
+    w.header(Kind::Beacon, 0).u8(PROTOCOL_VERSION).u16(port).str(name).u8(headset as u8);
     w.len()
 }
 
-pub fn read_beacon<'a>(r: &mut Reader<'a>) -> Result<(u8, u16, &'a str)> {
-    Ok((r.u8()?, r.u16()?, r.str()?))
+/// Returns (protocol, port, name, headset plugged in; None = not told).
+pub fn read_beacon<'a>(r: &mut Reader<'a>) -> Result<(u8, u16, &'a str, Option<bool>)> {
+    Ok((r.u8()?, r.u16()?, r.str()?, r.u8().ok().map(|v| v != 0)))
 }
 
 // ---------------------------------------------------------------------------
@@ -754,10 +757,15 @@ mod tests {
     #[test]
     fn beacon_and_reject_layouts() {
         let mut buf = [0u8; 64];
-        let n = write_beacon(&mut buf, DEFAULT_PORT, "audiorelay");
-        let (h, mut r) = read_header(&buf[..n]).unwrap();
-        assert_eq!(h.kind, Kind::Beacon as u8);
-        assert_eq!(read_beacon(&mut r).unwrap(), (PROTOCOL_VERSION, DEFAULT_PORT, "audiorelay"));
+        for on in [false, true] {
+            let n = write_beacon(&mut buf, DEFAULT_PORT, "audiorelay", on);
+            let (h, mut r) = read_header(&buf[..n]).unwrap();
+            assert_eq!(h.kind, Kind::Beacon as u8);
+            assert_eq!(read_beacon(&mut r).unwrap(), (PROTOCOL_VERSION, DEFAULT_PORT, "audiorelay", Some(on)));
+            // Receiver from before the headset flag.
+            let (_, mut r) = read_header(&buf[..n - 1]).unwrap();
+            assert_eq!(read_beacon(&mut r).unwrap(), (PROTOCOL_VERSION, DEFAULT_PORT, "audiorelay", None));
+        }
         let n = write_reject(&mut buf, RejectReason::VersionMismatch);
         let (_, mut r) = read_header(&buf[..n]).unwrap();
         assert_eq!(read_reject(&mut r).unwrap(), (2, PROTOCOL_VERSION));

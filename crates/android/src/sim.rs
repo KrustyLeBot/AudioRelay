@@ -2,7 +2,7 @@
 //! place of the AAudio callback (no sound device), so that the end-to-end
 //! test can measure it with `audiorelay fakepc` exactly like the Pi.
 //!
-//! Usage: AUDIORELAY_PASSWORD=secret audiorelay-android-sim [--port N] [--burst FRAMES]
+//! Usage: AUDIORELAY_PASSWORD=secret audiorelay-android-sim [--port N] [--burst FRAMES] [--headset]
 
 use audiorelay::engine::{log, now_us, Config, Engine, OutputLatency};
 use audiorelay_core::{auth, proto};
@@ -32,6 +32,10 @@ fn main() {
     };
     let mut r = engine.renderer.take().unwrap();
     r.output_started(proto::SAMPLE_RATE);
+    if args.iter().any(|a| a == "--headset") {
+        r.headset_label = "Simulated headset".into();
+        engine.shared.headset.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let mut out = vec![0i16; burst * 2];
     let step = burst as u64 * 1_000_000 / proto::SAMPLE_RATE as u64;
     let queued_us = (2 * step) as u32;

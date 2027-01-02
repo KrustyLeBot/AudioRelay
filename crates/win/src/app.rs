@@ -188,6 +188,11 @@ impl Handler for NetHandler {
         if link.compress.swap(on, Ordering::Relaxed) != on {
             log(&format!("Compression {} (signal {} dBm, jitter {} ms, lost {}, late {})", if on { "on" } else { "off" }, s.wifi_dbm, s.jitter_us / 1000, s.packets_lost, s.packets_late));
         }
+        // The headset is on another receiver: go there.
+        if let Some(f) = self.app.discovery.leave_for(!s.headset.is_empty()) {
+            log(&format!("No headset on this receiver, moving to {} ({})", f.name, f.addr));
+            link.reconnect.store(true, Ordering::Relaxed);
+        }
         let mut u = self.app.ui.lock().unwrap();
         u.stats = Some(s);
         u.stats_at = now_us();

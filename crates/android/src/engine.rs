@@ -20,7 +20,7 @@ use audiorelay_core::spsc;
 use audiorelay_core::stats::{Avg, LatencyWindow};
 use std::collections::VecDeque;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicI64, AtomicU16, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -95,6 +95,8 @@ pub struct Shared {
     /// Best current latency of a connected PC (µs, capture included), 0 = none.
     pub latency_us: AtomicU32,
     pub clients: AtomicU8,
+    /// Playing on a USB headset (not on the phone's default output).
+    pub headset: AtomicBool,
     pub streams: Mutex<StreamInfo>,
     pub snapshot: Mutex<Snapshot>,
     pub logs: Mutex<VecDeque<String>>,
@@ -116,6 +118,7 @@ impl Shared {
             wifi_quality: AtomicU8::new(255),
             latency_us: AtomicU32::new(0),
             clients: AtomicU8::new(0),
+            headset: AtomicBool::new(false),
             streams: Mutex::new(StreamInfo::default()),
             snapshot: Mutex::new(Snapshot::default()),
             logs: Mutex::new(VecDeque::new()),
@@ -665,11 +668,11 @@ fn beacon_loop(shared: Arc<Shared>) {
     let Ok(sock) = UdpSocket::bind(("0.0.0.0", 0)) else { return };
     sock.set_broadcast(true).ok();
     let mut buf = [0u8; 300];
-    let n = proto::write_beacon(&mut buf, shared.config.port, &shared.config.name);
     let mut cpu = ProcessCpu::default();
     let mut tick = 0u32;
     while !shared.net.stop.load(Ordering::Relaxed) {
         if tick % 5 == 0 {
+            let n = proto::write_beacon(&mut buf, shared.config.port, &shared.config.name, shared.headset.load(Ordering::Relaxed));
             let _ = sock.send_to(&buf[..n], ("255.255.255.255", proto::BEACON_PORT));
         }
         if tick % 10 == 0 {

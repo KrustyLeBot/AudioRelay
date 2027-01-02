@@ -533,12 +533,12 @@ fn show_menu(hwnd: HWND) {
                 let t = wide(text);
                 let _ = AppendMenuW(sub, flags, id, PCWSTR(t.as_ptr()));
             };
-            sub_add(MF_STRING | if chosen.is_none() { MF_CHECKED } else { MF_UNCHECKED }, ID_RECEIVER_ANY, "Automatique (le premier trouvé)");
+            sub_add(MF_STRING | if chosen.is_none() { MF_CHECKED } else { MF_UNCHECKED }, ID_RECEIVER_ANY, "Automatique (celui qui a le casque)");
             let mut listed = false;
             for (i, f) in seen.iter().take(ID_RECEIVER_LAST - ID_RECEIVER_FIRST + 1).enumerate() {
                 let on = chosen.as_ref().is_some_and(|c| c.eq_ignore_ascii_case(&f.name));
                 listed |= on;
-                sub_add(MF_STRING | if on { MF_CHECKED } else { MF_UNCHECKED }, ID_RECEIVER_FIRST + i, &format!("{} ({})", f.name, f.addr.ip()));
+                sub_add(MF_STRING | if on { MF_CHECKED } else { MF_UNCHECKED }, ID_RECEIVER_FIRST + i, &format!("{} ({}){}", f.name, f.addr.ip(), if f.headset == Some(true) { ", casque branché" } else { "" }));
             }
             if let (Some(c), false) = (&chosen, listed) {
                 sub_add(MF_STRING | MF_CHECKED | MF_GRAYED, 0, &format!("{c} (introuvable pour l'instant)"));
