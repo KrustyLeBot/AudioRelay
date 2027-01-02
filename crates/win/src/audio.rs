@@ -1179,6 +1179,33 @@ unsafe fn capture_keepalive(id: &str) -> Option<IAudioClient> {
     c3.cast().ok()
 }
 
+/// Keeps a render stream out of process loopback captures ("all sounds but
+/// my own", what a full-screen share records). In the Windows SDK header
+/// (audiosessiontypes.h) but missing from the `windows` crate. The sound
+/// still reaches the endpoint, so the cable's recording side is unchanged.
+const AUDCLNT_STREAMFLAGS_PREVENT_LOOPBACK_CAPTURE: u32 = 0x0100_0000;
+
+/// Ordinary shared stream for the microphone: the mix format when the rate
+/// matches (the case that was measured), else Windows converts from mono
+/// 16-bit.
+unsafe fn init_mic_out(dev: &IMMDevice, rate: u32, extra: u32) -> windows::core::Result<(IAudioClient, Fmt)> {
+    let base = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | extra;
+    let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
+    if let Ok(mix) = client.GetMixFormat() {
+        let f = describe(mix);
+        let ok = f.rate == rate && client.Initialize(AUDCLNT_SHAREMODE_SHARED, base, 0, 0, mix, None).is_ok();
+        CoTaskMemFree(Some(mix as *const _));
+        if ok {
+            return Ok((client, f));
+        }
+    }
+    // A failed Initialize leaves the client unusable: take a new one.
+    let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
+    let want = pcm16(1, rate);
+    client.Initialize(AUDCLNT_SHAREMODE_SHARED, base | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 0, 0, &want, None)?;
+    Ok((client, describe(&want)))
+}
+
 unsafe fn open_mic_out(id: &str, source: Option<&devices::Endpoint>, rate: u32) -> windows::core::Result<MicOut> {
     let dev = devices::device_by_id(id)?;
     let cap_keep = source.and_then(|e| capture_keepalive(&e.id));
@@ -1188,37 +1215,27 @@ unsafe fn open_mic_out(id: &str, source: Option<&devices::Endpoint>, rate: u32) 
     // played out of place, 22 times per second at a 144-frame period, at
     // every period at 48 frames, however full its buffer is. An ordinary
     // 10 ms stream comes out untouched. That was the crackling microphone.
-    let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
+    //
+    // First choice: hidden from process loopback, so that a full-screen
+    // share (Discord) does not send the voice a second time. Then the same
+    // without the flag, in case a Windows version refuses it.
+    let (client, fmt, hidden) = match init_mic_out(&dev, rate, AUDCLNT_STREAMFLAGS_PREVENT_LOOPBACK_CAPTURE) {
+        Ok((c, f)) => (c, f, true),
+        Err(e) => {
+            log(&format!("Mic playback cannot be hidden from screen shares: {e}"));
+            let (c, f) = init_mic_out(&dev, rate, 0)?;
+            (c, f, false)
+        }
+    };
     let mut def = 0i64;
     let _ = client.GetDevicePeriod(Some(&mut def), None);
-    // The mix format when the rate matches (the case that was measured),
-    // else let Windows convert from mono 16-bit.
-    let mut fmt = describe(&pcm16(1, rate));
-    let mut done = false;
-    if let Ok(mix) = client.GetMixFormat() {
-        let f = describe(mix);
-        if f.rate == rate && client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, mix, None).is_ok() {
-            fmt = f;
-            done = true;
-        }
-        CoTaskMemFree(Some(mix as *const _));
-    }
-    let client = if done {
-        client
-    } else {
-        // A failed Initialize leaves the client unusable: take a new one.
-        let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
-        let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-        client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, &pcm16(1, rate), None)?;
-        client
-    };
     let event = Event::new()?;
     client.SetEventHandle(event.0)?;
     let render: IAudioRenderClient = client.GetService()?;
     let buffer_frames = client.GetBufferSize()?;
     let period_frames = ((def.max(10_000) as u64 * rate as u64) / 10_000_000) as u32;
     client.Start()?;
-    log(&format!("Mic playback: ordinary shared stream, period {period_frames} frames ({fmt:?})"));
+    log(&format!("Mic playback: ordinary shared stream, period {period_frames} frames ({fmt:?}), hidden from screen shares: {hidden}"));
     Ok(MicOut { client, render, event, buffer_frames, period_frames: period_frames.max(1), fmt, _capture_keepalive: cap_keep })
 }
 
