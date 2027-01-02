@@ -304,6 +304,9 @@ What differs from the Pi:
   sound devices; the part that talks to the network runs without privileges,
   under the numeric id 47800.
 - The Wi-Fi helper and the CPU governor change are left out.
+- The output buffer starts at 6 periods instead of 3 (about 3 ms more): the NAS
+  holds the USB driver up for a few ms at times. To choose another length, set
+  `alsa_periods` to anything but 3 in the configuration file.
 - A DSM update may remove the unit. If the service is gone after an update, run
   `install` again (the password is kept if its folder is still there).
 - It announces itself as `audiorelay-<NAS name>`, as DSM already uses the plain

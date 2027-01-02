@@ -46,6 +46,11 @@ pub struct Settings {
     pub packet_us: u32,
     pub alsa_period_us: u32,
     pub alsa_periods: u32,
+    /// Periods that repeated underruns may add to the output buffer.
+    pub max_extra_periods: u32,
+    /// Periods in the microphone buffer. It is read as soon as it fills:
+    /// a longer one costs no latency, it only survives a longer stall.
+    pub mic_periods: u32,
     pub jitter_min_us: u32,
     pub profiles: String,
     pub realtime: bool,
@@ -126,7 +131,7 @@ pub fn open_device(h: &Headset, s: &Settings, extra_periods: u32) -> std::io::Re
     let mic = match &h.mic {
         Some(m) => {
             let mp = (s.alsa_period_us as u64 * m.rate as u64 / 1_000_000).max(16) as u32;
-            match Pcm::open(h.card, m.device, Direction::Capture, m.channels, m.rate, mp, 4, false) {
+            match Pcm::open(h.card, m.device, Direction::Capture, m.channels, m.rate, mp, s.mic_periods, false) {
                 Ok(p) => Some(p),
                 Err(e) => {
                     log(&format!("Microphone hw:{},{} unavailable ({e})", h.card, m.device));
@@ -208,6 +213,7 @@ pub struct AudioParams {
     pub fpp: usize,
     pub period_hint: usize,
     pub jitter_min_us: u32,
+    pub max_extra_periods: u32,
     pub realtime: bool,
     pub null_audio: bool,
 }
@@ -277,6 +283,9 @@ pub fn audio_thread(
     let mut dg_prev_loop = 0u64;
     let mut dg_prev_delay = -1i64;
     let mut chat_watch = StallWatch::new(now_us());
+    // Chat underruns since the headset was opened or the last quiet 10 s.
+    let mut chat_xruns: u32 = 0;
+    let mut chat_restarts: u32 = 0;
     let mut mic_overruns: u32 = 0;
     let mut mic_fill = 0usize;
     let mut mic_seq: u32 = 0;
@@ -322,6 +331,7 @@ pub fn audio_thread(
                         c.prefill();
                     }
                     chat_watch = StallWatch::new(now_us());
+                    chat_xruns = 0;
                     xrun_seen = short_buffer;
                     xrun_window = now_us();
                     shared.device_present.store(true, Ordering::Release);
@@ -505,12 +515,14 @@ pub fn audio_thread(
                     Stall::No => {}
                     Stall::Restart => {
                         log(&format!("Chat output stuck for 1 s (queue {:?} of {} frames): restarting it", c.delay(), c.buffer));
+                        chat_restarts += 1;
                         if let Err(e) = c.recover() {
                             log(&format!("Cannot restart the Chat output: {e}"));
                         }
                     }
                     Stall::Reopen => {
                         log("Chat output stuck again: reopening the headset");
+                        chat_restarts += 1;
                         reopen = true;
                     }
                 }
@@ -520,6 +532,15 @@ pub fn audio_thread(
                         underruns += 1;
                         dg.xr_chat += 1;
                         short_buffer += loop_on_time as u32;
+                        chat_xruns += 1;
+                        // Seen on a NAS: dozens in a few seconds, then a
+                        // silent Chat for good although the stream looked
+                        // alive. Only closing it resets the USB interface.
+                        if chat_xruns == CHAT_XRUN_STORM {
+                            log(&format!("{chat_xruns} Chat underruns in a row: reopening the headset"));
+                            chat_restarts += 1;
+                            reopen = true;
+                        }
                     }
                     _ => {}
                 }
@@ -555,11 +576,12 @@ pub fn audio_thread(
             if now_x.saturating_sub(xrun_window) >= 10_000_000 {
                 xrun_window = now_x;
                 xrun_seen = short_buffer;
+                chat_xruns = 0;
             } else if short_buffer.wrapping_sub(xrun_seen) >= 3 && now_x.saturating_sub(xrun_window) >= 500_000 {
                 xrun_window = now_x;
                 xrun_seen = short_buffer;
                 let extra = shared.extra_periods.load(Ordering::Relaxed);
-                if extra < 2 {
+                if extra < params.max_extra_periods {
                     shared.extra_periods.store(extra + 1, Ordering::Relaxed);
                     log(&format!("Output underruns ({underruns} so far): reopening with a buffer of {} periods", d.game.buffer / d.game.period.max(1) + 1));
                     reopen = true;
@@ -735,6 +757,9 @@ pub fn audio_thread(
                         d.game.buffer,
                         d.game.buffer as f64 * 1000.0 / rate as f64
                     );
+                    if chat_restarts > 0 {
+                        t.alsa.push_str(&format!(", Chat relancé {chat_restarts} fois"));
+                    }
                 }
                 t.clients.clear();
                 for s in sources.iter().filter(|s| s.active) {
@@ -793,6 +818,9 @@ fn send_nowait(sock: &UdpSocket, buf: &[u8], to: std::net::SocketAddr) {
         );
     }
 }
+
+/// Chat underruns within 10 s after which the headset is reopened.
+const CHAT_XRUN_STORM: u32 = 10;
 
 #[derive(Debug, PartialEq)]
 enum Stall {
@@ -972,6 +1000,7 @@ pub fn run(settings: Settings) -> std::io::Result<()> {
             fpp: settings.frames_per_packet(),
             period_hint: (settings.alsa_period_us as usize * proto::SAMPLE_RATE as usize / 1_000_000).max(16),
             jitter_min_us: settings.jitter_min_us,
+            max_extra_periods: settings.max_extra_periods,
             realtime: settings.realtime,
             null_audio: settings.null_audio,
         };

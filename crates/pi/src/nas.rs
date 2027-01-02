@@ -44,6 +44,19 @@ WantedBy=multi-user.target
 const MODULES: [&str; 9] =
     ["soundcore", "snd", "snd-timer", "snd-pcm", "snd-hwdep", "snd-seq-device", "snd-rawmidi", "snd-usbmidi-lib", "snd-usb-audio"];
 
+/// Measured on a DS218play: the USB driver is held up for up to 4 ms at
+/// times (192 frames gone between two loops), and 5 periods still underran.
+/// The kernel keeps at most 8 USB transfers in flight.
+const PERIODS: u32 = 6;
+pub const MAX_EXTRA_PERIODS: u32 = 2;
+pub const MIC_PERIODS: u32 = 16;
+
+/// Output buffer for the configured value. 3 is what the first versions
+/// wrote in every configuration file, not a choice.
+pub fn output_periods(configured: u32) -> u32 {
+    if configured == 0 || configured == 3 { PERIODS } else { configured.clamp(2, 8) }
+}
+
 pub fn is_nas() -> bool {
     Path::new("/etc.defaults/synoinfo.conf").exists() || Path::new("/etc/synoinfo.conf").exists()
 }
