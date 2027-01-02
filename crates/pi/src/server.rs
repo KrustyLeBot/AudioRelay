@@ -283,6 +283,8 @@ pub fn audio_thread(
     let mut dg_prev_loop = 0u64;
     let mut dg_prev_delay = -1i64;
     let mut chat_watch = StallWatch::new(now_us());
+    // Chat underruns since the headset was opened or the last quiet 10 s.
+    let mut chat_xruns: u32 = 0;
     let mut chat_restarts: u32 = 0;
     let mut mic_overruns: u32 = 0;
     let mut mic_fill = 0usize;
@@ -329,6 +331,7 @@ pub fn audio_thread(
                         c.prefill();
                     }
                     chat_watch = StallWatch::new(now_us());
+                    chat_xruns = 0;
                     xrun_seen = short_buffer;
                     xrun_window = now_us();
                     shared.device_present.store(true, Ordering::Release);
@@ -505,6 +508,7 @@ pub fn audio_thread(
                 chat_lim.process(&chat_acc[..period], &mut chat_mix[..period], 1);
                 let n = to_device(&chat_mix[..period], 1, c.channels as usize, &mut dev_out);
                 let wrote = c.write(&dev_out[..n]);
+                dg.chat_ok += matches!(wrote, Ok(n) if n > 0) as u32;
                 // The Chat output has no clock role: if its stream stops
                 // taking sound, every write just says "full" and only
                 // Chat goes silent.
@@ -529,6 +533,15 @@ pub fn audio_thread(
                         underruns += 1;
                         dg.xr_chat += 1;
                         short_buffer += loop_on_time as u32;
+                        chat_xruns += 1;
+                        // Seen on a NAS: dozens in a few seconds, then a
+                        // silent Chat for good although the stream looked
+                        // alive. Only closing it resets the USB interface.
+                        if chat_xruns == CHAT_XRUN_STORM {
+                            log(&format!("{chat_xruns} Chat underruns in a row: reopening the headset"));
+                            chat_restarts += 1;
+                            reopen = true;
+                        }
                     }
                     _ => {}
                 }
@@ -538,9 +551,10 @@ pub fn audio_thread(
             dg_prev_delay = d.game.delay().unwrap_or(-1);
             let now_d = now_us();
             if now_d.saturating_sub(dg_at) >= 10_000_000 {
-                if dg.xr_poll + dg.xr_game + dg.xr_chat > 0 || mic_overruns != dg.mic_seen || dg.gap_max > 5_000 {
+                let chat_refused = d.chat.is_some() && dg.chat_ok < dg.loops / 2;
+                if chat_refused || dg.xr_poll + dg.xr_game + dg.xr_chat > 0 || mic_overruns != dg.mic_seen || dg.gap_max > 5_000 {
                     log(&format!(
-                        "Audio loop, last 10 s: underruns game {} (seen by poll {}) chat {}, mic overruns {} | {} loops, longest gap {} µs, longest wait {} µs | output queue {}..{} frames (buffer {}), biggest drop between two loops {} frames",
+                        "Audio loop, last 10 s: underruns game {} (seen by poll {}) chat {}, mic overruns {} | {} loops, longest gap {} µs, longest wait {} µs | output queue {}..{} frames (buffer {}), biggest drop between two loops {} frames | Chat took {} writes, queue {:?}",
                         dg.xr_game,
                         dg.xr_poll,
                         dg.xr_chat,
@@ -551,7 +565,9 @@ pub fn audio_thread(
                         dg.delay_min,
                         dg.delay_max,
                         d.game.buffer,
-                        dg.drop_max
+                        dg.drop_max,
+                        dg.chat_ok,
+                        d.chat.as_ref().and_then(|c| c.delay())
                     ));
                 }
                 dg = LoopFigures { mic_seen: mic_overruns, ..Default::default() };
@@ -564,6 +580,7 @@ pub fn audio_thread(
             if now_x.saturating_sub(xrun_window) >= 10_000_000 {
                 xrun_window = now_x;
                 xrun_seen = short_buffer;
+                chat_xruns = 0;
             } else if short_buffer.wrapping_sub(xrun_seen) >= 3 && now_x.saturating_sub(xrun_window) >= 500_000 {
                 xrun_window = now_x;
                 xrun_seen = short_buffer;
@@ -806,6 +823,9 @@ fn send_nowait(sock: &UdpSocket, buf: &[u8], to: std::net::SocketAddr) {
     }
 }
 
+/// Chat underruns within 10 s after which the headset is reopened.
+const CHAT_XRUN_STORM: u32 = 10;
+
 #[derive(Debug, PartialEq)]
 enum Stall {
     No,
@@ -867,12 +887,14 @@ struct LoopFigures {
     xr_poll: u32,
     xr_game: u32,
     xr_chat: u32,
+    /// Chat writes that were taken; about one per loop is normal.
+    chat_ok: u32,
     mic_seen: u32,
 }
 
 impl Default for LoopFigures {
     fn default() -> Self {
-        LoopFigures { loops: 0, gap_max: 0, wait_max: 0, delay_min: i64::MAX, delay_max: 0, drop_max: 0, xr_poll: 0, xr_game: 0, xr_chat: 0, mic_seen: 0 }
+        LoopFigures { loops: 0, gap_max: 0, wait_max: 0, delay_min: i64::MAX, delay_max: 0, drop_max: 0, xr_poll: 0, xr_game: 0, xr_chat: 0, chat_ok: 0, mic_seen: 0 }
     }
 }
 
