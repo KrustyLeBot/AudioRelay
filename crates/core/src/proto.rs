@@ -52,6 +52,10 @@ pub enum Kind {
     Stats = 10,
     Bye = 11,
     Beacon = 12,
+    /// PC → receiver: restart the service. Older receivers ignore it.
+    Restart = 13,
+    /// Receiver → PC: answer to `Restart`, sent before restarting.
+    RestartAck = 14,
 }
 
 impl Kind {
@@ -69,6 +73,8 @@ impl Kind {
             10 => Kind::Stats,
             11 => Kind::Bye,
             12 => Kind::Beacon,
+            13 => Kind::Restart,
+            14 => Kind::RestartAck,
             _ => return None,
         })
     }
@@ -506,6 +512,29 @@ pub fn read_pong(r: &mut Reader) -> Result<Pong> {
     Ok(Pong { t1: r.u64()?, t2: r.u64()?, t3: r.u64()? })
 }
 
+/// `mac` is `auth::restart_mac`: the session id alone travels in clear in
+/// every packet, so it is not enough to allow a restart.
+pub fn write_restart(buf: &mut [u8], session: u32, mac: &[u8; MAC_LEN]) -> usize {
+    let mut w = Writer::new(buf);
+    w.header(Kind::Restart, session).bytes(mac);
+    w.len()
+}
+
+pub fn read_restart(r: &mut Reader) -> Result<[u8; MAC_LEN]> {
+    r.array()
+}
+
+/// `accepted` is false when the receiver cannot restart by itself (Android).
+pub fn write_restart_ack(buf: &mut [u8], session: u32, accepted: bool) -> usize {
+    let mut w = Writer::new(buf);
+    w.header(Kind::RestartAck, session).u8(accepted as u8);
+    w.len()
+}
+
+pub fn read_restart_ack(r: &mut Reader) -> Result<bool> {
+    Ok(r.u8()? != 0)
+}
+
 pub fn write_bye(buf: &mut [u8], session: u32) -> usize {
     let mut w = Writer::new(buf);
     w.header(Kind::Bye, session);
@@ -707,6 +736,19 @@ mod tests {
         let n = write_stats(&mut buf, 5, &s);
         let (_, mut r) = read_header(&buf[..n]).unwrap();
         assert_eq!(read_stats(&mut r).unwrap(), s);
+    }
+
+    #[test]
+    fn restart_roundtrip() {
+        let mut buf = [0u8; MAX_PACKET];
+        let n = write_restart(&mut buf, 7, &[9; MAC_LEN]);
+        let (h, mut r) = read_header(&buf[..n]).unwrap();
+        assert_eq!((Kind::from_u8(h.kind), h.session), (Some(Kind::Restart), 7));
+        assert_eq!(read_restart(&mut r), Ok([9; MAC_LEN]));
+        let n = write_restart_ack(&mut buf, 7, true);
+        let (h, mut r) = read_header(&buf[..n]).unwrap();
+        assert_eq!(Kind::from_u8(h.kind), Some(Kind::RestartAck));
+        assert_eq!(read_restart_ack(&mut r), Ok(true));
     }
 
     #[test]

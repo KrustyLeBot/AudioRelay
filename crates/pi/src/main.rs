@@ -45,6 +45,7 @@ Usage : audiorelay <commande>
               --null-audio : sans carte son (test)
   fakepc      client de test : --server <ip[:port]> --password <mdp> --seconds <n>
               --compressed : envoie le son compressé (comme en Wi-Fi faible)
+              --restart : demande au récepteur de redémarrer après 2 s
 ";
 
 #[cfg(target_os = "linux")]
@@ -138,6 +139,7 @@ fn main() {
             seconds: opt("--seconds").and_then(|s| s.parse().ok()).unwrap_or(10),
             json: flag("--quiet"),
             compressed: flag("--compressed"),
+            restart: flag("--restart"),
         }),
         "version" | "--version" | "-V" => {
             println!("audiorelay {} ({}, protocole {})", audiorelay_core::version_string(), install::ASSET, audiorelay_core::proto::PROTOCOL_VERSION);

@@ -995,6 +995,12 @@ fn to_device(src: &[i16], src_ch: usize, dev_ch: usize, out: &mut [i16]) -> usiz
 // ---------------------------------------------------------------------------
 // Service entry point.
 
+/// A PC asked for a restart: systemd starts the service again
+/// (`Restart=always`), and the headset is opened from scratch.
+fn restart() {
+    std::process::exit(0);
+}
+
 pub fn run(settings: Settings) -> std::io::Result<()> {
     let _ = now_us();
     if settings.key.is_none() {
@@ -1032,7 +1038,7 @@ pub fn run(settings: Settings) -> std::io::Result<()> {
             if s.realtime && !set_realtime(70) {
                 log("Note: could not set real-time priority for the network thread");
             }
-            let ns = NetSettings { key: s.key, name: s.name.clone(), frames_per_packet: s.frames_per_packet() as u16 };
+            let ns = NetSettings { key: s.key, name: s.name.clone(), frames_per_packet: s.frames_per_packet() as u16, on_restart: Some(restart) };
             net_thread(sock, ns, &sh.net, prod, tx, now_us, log)
         })?
     };

@@ -48,6 +48,12 @@ pub fn server_mac(key: &Key, nonce_s: &[u8; NONCE_LEN], nonce_c: &[u8; NONCE_LEN
     hmac(key, &[b"s", nonce_s, nonce_c, &session.to_le_bytes()])
 }
 
+/// Proves that a restart request comes from a PC that knows the password.
+/// The session ends with the restart: a copied request is worth nothing.
+pub fn restart_mac(key: &Key, session: u32) -> [u8; MAC_LEN] {
+    hmac(key, &[b"r", &session.to_le_bytes()])
+}
+
 /// Constant-time comparison.
 pub fn mac_eq(a: &[u8; MAC_LEN], b: &[u8; MAC_LEN]) -> bool {
     let mut d = 0u8;
@@ -96,6 +102,8 @@ mod tests {
         assert!(!mac_eq(&a, &client_mac(&k, &[1; 16], &[3; 16], 5)));
         assert!(!mac_eq(&a, &client_mac(&derive_key("other"), &[1; 16], &[2; 16], 5)));
         assert_ne!(a, server_mac(&k, &[1; 16], &[2; 16], 5));
+        assert_ne!(restart_mac(&k, 5), restart_mac(&k, 6));
+        assert_ne!(restart_mac(&k, 5), restart_mac(&derive_key("other"), 5));
     }
 
     #[test]

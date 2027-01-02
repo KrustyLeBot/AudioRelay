@@ -63,6 +63,13 @@ kill -9 "$PARENT"; sleep 0.5
 kill -0 "$CHILD" 2>/dev/null && fail "the service outlived its parent"
 cat "$W/log"
 
+# Restart asked by the PC: both processes end, systemd does the rest.
+chroot "$R" $AR nas-run --null-audio > "$W/log" 2>&1 &
+sleep 2
+"$BIN" fakepc --server 127.0.0.1:47800 --password ci-secret --seconds 5 --restart --quiet > "$R/tmp/restart" || true
+grep -q "^RESTART Accepted" "$R/tmp/restart" || fail "restart not accepted"
+pgrep -f "^$AR" > /dev/null && fail "the service did not stop for a restart"
+
 chroot "$R" $AR uninstall
 after=$(cd "$W/up" && find . -type f -o -type l | sort)
 [ "$before" = "$after" ] || fail "files left behind: $(diff <(echo "$before") <(echo "$after"))"

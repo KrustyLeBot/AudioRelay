@@ -32,6 +32,7 @@ const ID_LOG: usize = 16;
 const ID_SETUP_HELP: usize = 17;
 const ID_LOCAL: usize = 18;
 const ID_QUIT: usize = 19;
+const ID_RESTART: usize = 20;
 /// Receiver choice: ID_RECEIVER_ANY, then one id per receiver seen.
 const ID_RECEIVER_ANY: usize = 200;
 const ID_RECEIVER_FIRST: usize = 201;
@@ -546,6 +547,8 @@ fn show_menu(hwnd: HWND) {
             let _ = AppendMenuW(m, MF_POPUP, sub.0 as usize, PCWSTR(t.as_ptr()));
             with_ctx(|c| c.menu_receivers = seen.iter().map(|f| f.name.clone()).collect());
         }
+        let connected = app.ui.lock().unwrap().state.as_ref().is_some_and(|s| s.is_connected());
+        add(MF_STRING | if connected { MF_ENABLED } else { MF_GRAYED }, ID_RESTART, "Redémarrer le récepteur");
         if let Ok(sub) = CreatePopupMenu() {
             let mode = app.link.compress_mode.load(Ordering::Relaxed) as usize;
             for (i, text) in ["Automatique (quand le Wi-Fi du récepteur est faible)", "Toujours", "Jamais"].iter().enumerate() {
@@ -626,6 +629,10 @@ fn on_command(hwnd: HWND, id: usize) {
                 c.app.link.compress_mode.store(mode as u8, Ordering::Relaxed);
                 refresh(c);
             });
+        }
+        // The network thread sends it; the outcome comes as a notification.
+        ID_RESTART => {
+            with_ctx(|c| c.app.link.restart.store(true, Ordering::Relaxed));
         }
         ID_PASSWORD => prompt_password(false),
         ID_SETUP_HELP => message_box(&help_text(), false),
@@ -916,6 +923,10 @@ fn prompt_password(wrong: bool) {
 const ID_COPY: usize = 1001;
 const ID_UPDATE_BTN: usize = 1002;
 const ID_RECONF_BTN: usize = 1003;
+const ID_RESTART_BTN: usize = 1004;
+/// Left edge and width of the buttons: copy, update, reconfigure, restart.
+const BUTTONS: [(i32, i32); 4] = [(6, 190), (202, 130), (338, 130), (474, 220)];
+static STATUS_RESTART: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static STATUS_RECONF: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static STATUS_UPDATE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 const COPY_BAR: i32 = 36;
@@ -972,15 +983,19 @@ unsafe extern "system" fn status_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let h = ((lp.0 >> 16) & 0xFFFF) as i32;
             let copy = STATUS_COPY.load(Ordering::Relaxed);
             if copy != 0 {
-                let _ = MoveWindow(HWND(copy as *mut _), 6, 4, 260, COPY_BAR - 8, true);
+                let _ = MoveWindow(HWND(copy as *mut _), BUTTONS[0].0, 4, BUTTONS[0].1, COPY_BAR - 8, true);
             }
             let upd = STATUS_UPDATE.load(Ordering::Relaxed);
             if upd != 0 {
-                let _ = MoveWindow(HWND(upd as *mut _), 272, 4, 200, COPY_BAR - 8, true);
+                let _ = MoveWindow(HWND(upd as *mut _), BUTTONS[1].0, 4, BUTTONS[1].1, COPY_BAR - 8, true);
             }
             let rc = STATUS_RECONF.load(Ordering::Relaxed);
             if rc != 0 {
-                let _ = MoveWindow(HWND(rc as *mut _), 478, 4, 200, COPY_BAR - 8, true);
+                let _ = MoveWindow(HWND(rc as *mut _), BUTTONS[2].0, 4, BUTTONS[2].1, COPY_BAR - 8, true);
+            }
+            let rs = STATUS_RESTART.load(Ordering::Relaxed);
+            if rs != 0 {
+                let _ = MoveWindow(HWND(rs as *mut _), BUTTONS[3].0, 4, BUTTONS[3].1, COPY_BAR - 8, true);
             }
             let edit = STATUS_EDIT.load(Ordering::Relaxed);
             if edit != 0 {
@@ -1001,6 +1016,12 @@ unsafe extern "system" fn status_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_COMMAND if (wp.0 & 0xFFFF) == ID_RECONF_BTN => {
             if let Some(tray) = with_ctx(|c| c.hwnd) {
                 on_command(tray, ID_RENAME);
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND if (wp.0 & 0xFFFF) == ID_RESTART_BTN => {
+            if let Some(tray) = with_ctx(|c| c.hwnd) {
+                on_command(tray, ID_RESTART);
             }
             LRESULT(0)
         }
@@ -1077,9 +1098,9 @@ pub fn run(app: Arc<App>) {
             w!("BUTTON"),
             w!("Copier (stats + journal)"),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            6,
+            BUTTONS[0].0,
             4,
-            260,
+            BUTTONS[0].1,
             COPY_BAR - 8,
             Some(status_hwnd),
             Some(HMENU(ID_COPY as isize as *mut _)),
@@ -1094,9 +1115,9 @@ pub fn run(app: Arc<App>) {
             w!("BUTTON"),
             w!("Mettre à jour"),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            272,
+            BUTTONS[1].0,
             4,
-            200,
+            BUTTONS[1].1,
             COPY_BAR - 8,
             Some(status_hwnd),
             Some(HMENU(ID_UPDATE_BTN as isize as *mut _)),
@@ -1111,9 +1132,9 @@ pub fn run(app: Arc<App>) {
             w!("BUTTON"),
             w!("Reconfigurer"),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            478,
+            BUTTONS[2].0,
             4,
-            200,
+            BUTTONS[2].1,
             COPY_BAR - 8,
             Some(status_hwnd),
             Some(HMENU(ID_RECONF_BTN as isize as *mut _)),
@@ -1123,6 +1144,23 @@ pub fn run(app: Arc<App>) {
         .unwrap_or_default();
         SendMessageW(rc_btn, WM_SETFONT, Some(WPARAM(ui_font.0 as usize)), Some(LPARAM(1)));
         STATUS_RECONF.store(rc_btn.0 as isize, Ordering::Relaxed);
+        let rs_btn = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("BUTTON"),
+            w!("Redémarrer le récepteur"),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            BUTTONS[3].0,
+            4,
+            BUTTONS[3].1,
+            COPY_BAR - 8,
+            Some(status_hwnd),
+            Some(HMENU(ID_RESTART_BTN as isize as *mut _)),
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default();
+        SendMessageW(rs_btn, WM_SETFONT, Some(WPARAM(ui_font.0 as usize)), Some(LPARAM(1)));
+        STATUS_RESTART.store(rs_btn.0 as isize, Ordering::Relaxed);
 
         let icons = [make_icon(IconColor::Green), make_icon(IconColor::Orange), make_icon(IconColor::Red), make_icon(IconColor::Grey)];
         let mut nid = NOTIFYICONDATAW {

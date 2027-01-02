@@ -42,6 +42,10 @@ pub struct NetSettings {
     pub key: Option<Key>,
     pub name: String,
     pub frames_per_packet: u16,
+    /// Restarts the whole receiver when a PC asks for it. Called by the
+    /// network thread, so it works even if the audio code is stuck.
+    /// None: not possible here, and the PC is told so.
+    pub on_restart: Option<fn()>,
 }
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {
@@ -221,6 +225,30 @@ pub fn net_thread<T: From<NetEvent>>(
                 let n = proto::write_welcome(&mut out, session, &w);
                 let _ = sock.send_to(&out[..n], from);
                 log(&format!("PC connected: {} ({from})", p.name));
+            }
+            Some(Kind::Restart) => {
+                let (Some(key), Ok(mac)) = (settings.key, proto::read_restart(&mut r)) else { continue };
+                if find(&clients).is_none() {
+                    let n = proto::write_reject(&mut out, RejectReason::UnknownSession);
+                    let _ = sock.send_to(&out[..n], from);
+                    continue;
+                }
+                if !auth::mac_eq(&mac, &auth::restart_mac(&key, h.session)) {
+                    log(&format!("Restart request from {from} refused"));
+                    continue;
+                }
+                let n = proto::write_restart_ack(&mut out, h.session, settings.on_restart.is_some());
+                let Some(restart) = settings.on_restart else {
+                    let _ = sock.send_to(&out[..n], from);
+                    continue;
+                };
+                // Nobody will be there to answer a second request.
+                for _ in 0..3 {
+                    let _ = sock.send_to(&out[..n], from);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                log(&format!("Restart asked by the PC {from}"));
+                restart();
             }
             Some(Kind::Bye) => {
                 if let Some(i) = find(&clients) {

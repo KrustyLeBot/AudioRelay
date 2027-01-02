@@ -5,7 +5,7 @@ use crate::devices;
 use crate::settings::{self, Settings};
 use crate::ui;
 use crate::util::{log, now_us, wide};
-use audiorelay_core::client::{self, ClientConfig, Handler, Link, State};
+use audiorelay_core::client::{self, ClientConfig, Handler, Link, Restart, State};
 use audiorelay_core::codec::{self, Adaptive, Mode};
 use audiorelay_core::discovery::{self, Discovery};
 use audiorelay_core::proto::{self, AudioHeader, Stats};
@@ -191,6 +191,19 @@ impl Handler for NetHandler {
         let mut u = self.app.ui.lock().unwrap();
         u.stats = Some(s);
         u.stats_at = now_us();
+    }
+
+    fn on_restart(&mut self, r: Restart) {
+        log(&format!("Receiver restart: {r:?}"));
+        ui::queue_note(
+            match r {
+                Restart::Accepted => "Le récepteur redémarre, le son revient dans quelques secondes.",
+                Restart::Refused => "Ce récepteur (téléphone Android) ne se redémarre pas à distance.",
+                Restart::NoAnswer => "Le récepteur n'a pas répondu. Il est peut-être trop ancien : lancez « sudo audiorelay update » dessus.",
+                Restart::NotConnected => "Aucun récepteur connecté : impossible de le redémarrer d'ici.",
+            }
+            .into(),
+        );
     }
 
     fn on_state(&mut self, s: &State) {

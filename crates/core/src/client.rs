@@ -64,6 +64,9 @@ pub struct Link {
     /// Set to drop the connection and look for the receiver again (the
     /// user chose another one).
     pub reconnect: AtomicBool,
+    /// Set to ask the receiver to restart; `Handler::on_restart` gets the
+    /// outcome.
+    pub restart: AtomicBool,
     /// Compression choice (`codec::Mode`) and what is in use right now.
     pub compress_mode: std::sync::atomic::AtomicU8,
     pub compress: AtomicBool,
@@ -97,6 +100,7 @@ impl Link {
             key_generation: AtomicU32::new(0),
             paused: AtomicBool::new(false),
             reconnect: AtomicBool::new(false),
+            restart: AtomicBool::new(false),
             compress_mode: std::sync::atomic::AtomicU8::new(0),
             compress: AtomicBool::new(false),
             capture_us: AtomicU32::new(0),
@@ -146,11 +150,24 @@ impl Link {
     }
 }
 
+/// What became of a restart request (`Link::restart`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Restart {
+    /// The receiver is restarting; the connection comes back by itself.
+    Accepted,
+    /// The receiver cannot restart by itself (Android).
+    Refused,
+    /// No answer: link lost, or a receiver too old to know the request.
+    NoAnswer,
+    NotConnected,
+}
+
 pub trait Handler {
     /// Microphone packet from the Pi. `arrival` is the local clock (µs).
     fn on_mic(&mut self, h: &AudioHeader, payload: &[u8], arrival: u64);
     fn on_stats(&mut self, s: proto::Stats);
     fn on_state(&mut self, s: &State);
+    fn on_restart(&mut self, _r: Restart) {}
 }
 
 pub struct ClientConfig {
@@ -163,6 +180,11 @@ pub struct ClientConfig {
 const PING_INTERVAL_US: u64 = 250_000;
 const SILENCE_TIMEOUT_US: u64 = 2_000_000;
 const HANDSHAKE_TIMEOUT_US: u64 = 1_500_000;
+/// A restart request is repeated until answered, then given up.
+const RESTART_RETRY_US: u64 = 250_000;
+const RESTART_TIMEOUT_US: u64 = 2_000_000;
+/// systemd starts the service again after 2 s.
+const RESTART_PAUSE_US: u64 = 2_500_000;
 
 /// Runs the connection loop until `stop` is set. `discover` returns the Pi's
 /// address when known (it must not block for long), `now` is the local
@@ -191,6 +213,8 @@ pub fn run(
     let mut nonce_counter = 0u64;
     let mut nonce_s_pending: Option<[u8; proto::NONCE_LEN]> = None;
     let mut server_name_pending = String::new();
+    // Restart request on its way: (give up at, send again at).
+    let mut restarting: Option<(u64, u64)> = None;
 
     let set_state = |s: State, state: &mut State, handler: &mut dyn Handler| {
         if *state != s {
@@ -219,6 +243,24 @@ pub fn run(
             retry_at = 0;
             state = State::Connecting(SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0));
             set_state(State::Searching, &mut state, handler);
+        }
+
+        if link.restart.swap(false, Ordering::Relaxed) {
+            if state.is_connected() {
+                restarting = Some((t + RESTART_TIMEOUT_US, t));
+            } else {
+                handler.on_restart(Restart::NotConnected);
+            }
+        }
+        if let Some((end, next)) = restarting {
+            if t >= end || !state.is_connected() {
+                restarting = None;
+                handler.on_restart(Restart::NoAnswer);
+            } else if let (true, Some(k), Some(s)) = (t >= next, key, server) {
+                let n = proto::write_restart(&mut out, session, &auth::restart_mac(&k, session));
+                let _ = link.sock.send_to(&out[..n], s);
+                restarting = Some((end, t + RESTART_RETRY_US));
+            }
         }
 
         // Start a handshake when idle.
@@ -386,6 +428,18 @@ pub fn run(
                 if let Ok(s) = proto::read_stats(&mut r) {
                     last_rx = arrival;
                     handler.on_stats(s);
+                }
+            }
+            Some(Kind::RestartAck) if h.session == session && restarting.is_some() => {
+                let Ok(accepted) = proto::read_restart_ack(&mut r) else { continue };
+                restarting = None;
+                handler.on_restart(if accepted { Restart::Accepted } else { Restart::Refused });
+                if accepted {
+                    link.set_connected(None, 0, 0);
+                    clock.reset();
+                    link.offset_valid.store(false, Ordering::Relaxed);
+                    retry_at = arrival + RESTART_PAUSE_US;
+                    set_state(State::Searching, &mut state, handler);
                 }
             }
             _ => {}

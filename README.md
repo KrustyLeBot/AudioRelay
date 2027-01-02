@@ -179,11 +179,16 @@ One exe, no installer.
   detected headset, *Statistiques…*, *Pause*, *Démarrage automatique*,
   *Mot de passe du récepteur…*, *Récepteur* (which one, when several are
   found), *Compression du son*, help for the Windows/Discord settings,
-  *Reconfigurer (câbles et Windows)*,
+  *Reconfigurer (câbles et Windows)*, *Redémarrer le récepteur*,
   *Rechercher une mise à jour*, log, *Quitter*.
-- The statistics window has *Copier (stats + journal)*, *Mettre à jour* and
-  *Reconfigurer*;
+- The statistics window has *Copier (stats + journal)*, *Mettre à jour*,
+  *Reconfigurer* and *Redémarrer le récepteur*;
   after an update the new version reopens that window where it was.
+- *Redémarrer le récepteur* restarts the AudioRelay service on the Pi or NAS
+  (not the machine), for example when Chat goes silent. The request is signed
+  with the password, and the sound comes back by itself after a few seconds.
+  The receiver must be up to date and still connected; the Android app does
+  not support it.
 - Files: `%APPDATA%\AudioRelay\config.ini` (settings; `server = <ip>` forces an
   address if discovery is blocked) and `audiorelay.log`.
 - If the Pi is unreachable, the virtual outputs still accept audio (it is
@@ -711,7 +716,7 @@ only applies its low-latency Wi-Fi mode while the screen is on. New versions:
 | No sound, icon green | *Reconfigurer* (statistics window); `audiorelay status` must show the headset; with VB-Cable, leave its *Latency* at the default (3x256 gives silence) |
 | No sound from an app that worked before | Apps that render through the Windows low-latency API are not in the loopback; set `cable_capture = 1` in `config.ini` |
 | Crackles | Check "Coupures sortie" and lost packets in the statistics; move the Wi-Fi key, try Ethernet, or set `alsa_periods = 3` / `jitter_min_us = 2000` |
-| One headset output silent (Chat or Game) | Check the ChatMix dial, then stop the service and run `audiorelay tone` as root: it beeps on Game, then on Chat, without any PC. Start the service again afterwards |
+| One headset output silent (Chat or Game) | *Redémarrer le récepteur* (PC menu or statistics window). If it comes back: check the ChatMix dial, then stop the service and run `audiorelay tone` as root: it beeps on Game, then on Chat, without any PC. Start the service again afterwards |
 | Headset not detected | `audiorelay devices`; unplug/replug the dongle (hotplug is supported); see the profiles section |
 | Logs | Pi: `journalctl -u audiorelay -f`. PC: menu → *Ouvrir le journal* |
 

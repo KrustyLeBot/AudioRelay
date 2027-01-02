@@ -6,7 +6,7 @@
 use crate::server::now_us;
 use audiorelay_core::auth;
 use audiorelay_core::codec;
-use audiorelay_core::client::{self, ClientConfig, Handler, Link, State};
+use audiorelay_core::client::{self, ClientConfig, Handler, Link, Restart, State};
 use audiorelay_core::discovery::{self, Discovery};
 use audiorelay_core::proto::{self, AudioHeader, Stats};
 use std::net::{SocketAddr, UdpSocket};
@@ -21,6 +21,8 @@ pub struct Options {
     pub json: bool,
     /// Send compressed sound, as the Windows app does on a weak link.
     pub compressed: bool,
+    /// Ask the receiver to restart after 2 s.
+    pub restart: bool,
 }
 
 #[derive(Default)]
@@ -60,6 +62,9 @@ impl Handler for H {
             println!("[{}]", s.label());
         }
         self.0.lock().unwrap().state = format!("{s:?}");
+    }
+    fn on_restart(&mut self, r: Restart) {
+        println!("RESTART {r:?}");
     }
 }
 
@@ -162,7 +167,15 @@ pub fn run(o: Options) -> std::io::Result<()> {
         })
     };
 
-    std::thread::sleep(Duration::from_secs(o.seconds));
+    let mut left = o.seconds;
+    if o.restart {
+        std::thread::sleep(Duration::from_secs(2));
+        // Only what comes after the restart counts.
+        data.lock().unwrap().reports.clear();
+        link.restart.store(true, Ordering::Relaxed);
+        left = left.saturating_sub(2);
+    }
+    std::thread::sleep(Duration::from_secs(left));
     stop.store(true, Ordering::Relaxed);
     let _ = sender.join();
     let _ = net.join();

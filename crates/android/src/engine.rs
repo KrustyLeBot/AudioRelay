@@ -616,7 +616,7 @@ impl Engine {
         {
             let sock = sock.try_clone()?;
             let sh = shared.clone();
-            let ns = NetSettings { key: config.key, name: config.name.clone(), frames_per_packet: config.frames_per_packet() as u16 };
+            let ns = NetSettings { key: config.key, name: config.name.clone(), frames_per_packet: config.frames_per_packet() as u16, on_restart: None };
             threads.push(std::thread::Builder::new().name("ar-net".into()).spawn(move || {
                 raise_priority();
                 server::net_thread(sock, ns, &sh.net, prod, tx, now_us, log)

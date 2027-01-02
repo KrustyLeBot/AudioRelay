@@ -11,7 +11,7 @@ BIN=${1:-target/release/audiorelay}
 SECS=${2:-8}
 MAX_AVG=${3:-20000}
 SIM=${4:-}
-PORT=47950
+PORT=${PORT:-47950}
 
 if [ -n "$SIM" ]; then
   LABEL="Android engine"
@@ -50,5 +50,24 @@ CLOST=$(echo "$CRESULT" | sed -E 's/.* lost=([0-9]+).*/\1/')
 echo "Compressed: ${CAVG} µs, lost packets: ${CLOST}"
 [ "$CAVG" -lt $((MAX_AVG + 15000)) ] || { echo "FAIL: compressed latency ${CAVG} µs too high"; exit 1; }
 [ "$CLOST" -lt 50 ] || { echo "FAIL: ${CLOST} packets lost with compressed sound"; exit 1; }
+
+# Restart asked by the PC. The Pi service must end (systemd starts it
+# again, here this script does) and the sound must come back by itself;
+# the Android engine must answer that it cannot.
+"$BIN" fakepc --server "127.0.0.1:$PORT" --password ci-secret --seconds 12 --restart > restart.log &
+FAKE=$!
+if [ -n "$SIM" ]; then
+  wait $FAKE || { cat restart.log; echo "FAIL: sound lost after a refused restart"; exit 1; }
+  grep -q "^RESTART Refused" restart.log || { cat restart.log; echo "FAIL: restart not refused"; exit 1; }
+  kill -0 $SERVER || { echo "FAIL: the Android engine stopped"; exit 1; }
+else
+  sleep 3.5
+  if kill -0 $SERVER 2>/dev/null; then echo "FAIL: the service did not stop"; exit 1; fi
+  AUDIORELAY_PASSWORD=ci-secret "$BIN" run --null-audio --no-realtime --port "$PORT" >> server.log 2>&1 &
+  SERVER=$!
+  wait $FAKE || { cat restart.log server.log; echo "FAIL: no sound after the restart"; exit 1; }
+  grep -q "^RESTART Accepted" restart.log || { cat restart.log; echo "FAIL: restart not confirmed"; exit 1; }
+fi
+grep -E "^(RESTART|\[|RESULT)" restart.log
 echo "### End-to-end latency, $LABEL (localhost, no sound card)" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 echo "\`$RESULT\`" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
