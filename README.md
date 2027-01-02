@@ -173,7 +173,15 @@ One exe, no installer.
   missing), sets the Windows default output, communication output and input,
   enables autostart at logon (`HKCU\...\Run`), shows the 4-line table of
   devices (Windows + Discord), then asks for the receiver password.
-- Later launches: silent, tray icon only. Icon colour: green = connected,
+- Later launches: silent, tray icon only (Windows 11 hides new icons behind
+  the `^` arrow: drag it next to the clock). Launching the exe while it runs
+  opens the statistics window of the running one.
+- Autostart follows the exe: if you move it, launch it once from its new place.
+  *Démarrage automatique* also shows when Windows itself has switched the entry
+  off (Task Manager > Startup apps); checking it switches it on again.
+- Sleep: the audio devices are closed before the PC sleeps and reopened 3 s
+  after it wakes up, the headset once Windows has found it again for good.
+- Icon colour: green = connected,
   orange = searching, red = needs attention (password, version), grey = paused.
 - Tooltip: `AudioRelay : 9 ms`. Menu (French): connection state, latency,
   detected headset, *Statistiques…*, *Pause*, *Démarrage automatique*,

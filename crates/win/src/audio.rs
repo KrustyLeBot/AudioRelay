@@ -8,7 +8,7 @@ use audiorelay_core::jitter::{JitterBuffer, JitterConfig, PacketMeta};
 use audiorelay_core::proto::{self, AudioHeader};
 use audiorelay_core::spsc;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows::core::PCWSTR;
@@ -89,6 +89,8 @@ pub struct Shared {
     /// closed. An exclusive stream left open across sleep can hang in the
     /// USB audio driver on wake, and the process then cannot even be killed.
     pub suspended: AtomicBool,
+    /// Time of the last wake-up (`now_us`, 0 = none since the start).
+    pub woke_at: AtomicU64,
 }
 
 /// Waits while Windows sleeps. Call with every device closed.
@@ -643,7 +645,7 @@ unsafe fn open_cable(id: &str, vac: bool) -> Option<Loopback> {
         return Some(Loopback { client, capture, event, fmt: f, _keepalive: None, silence: None, engine_period_us: 0, low_latency: true });
     }
     let formats = [pcm16(2, RATE), crate::local::pcm(2, 24), crate::local::pcm(2, 32)];
-    let (client, fmt, frames) = crate::local::open_exclusive(&dev, &formats, "cable capture")?;
+    let (client, fmt, frames) = crate::local::open_exclusive(&dev, &formats, "cable capture").ok()??;
     let capture: IAudioCaptureClient = client.GetService().ok()?;
     client.Start().ok()?;
     log(&format!("Cable recording side '{id}': exclusive, {frames} frames per period"));

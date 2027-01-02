@@ -74,8 +74,9 @@ fn raw(f: &WAVEFORMATEX) -> Vec<u8> {
 
 /// Exclusive stream at the device's minimum period, polled (no event).
 /// Tries the driver's own format first, then `formats` (plain and
-/// WAVEFORMATEXTENSIBLE). Every refusal is logged.
-pub(crate) unsafe fn open_exclusive(dev: &IMMDevice, formats: &[WAVEFORMATEX], what: &str) -> Option<(IAudioClient, Fmt, u32)> {
+/// WAVEFORMATEXTENSIBLE). Every refusal is logged. An error means that the
+/// device itself does not work: no other format or mode is worth a try.
+pub(crate) unsafe fn open_exclusive(dev: &IMMDevice, formats: &[WAVEFORMATEX], what: &str) -> windows::core::Result<Option<(IAudioClient, Fmt, u32)>> {
     let mut cands: Vec<Vec<u8>> = Vec::new();
     if let Some(d) = device_format(dev) {
         cands.push(d);
@@ -92,7 +93,7 @@ pub(crate) unsafe fn open_exclusive(dev: &IMMDevice, formats: &[WAVEFORMATEX], w
             log(&format!("{what}: exclusive {label}: not 48 kHz, skipped"));
             continue;
         }
-        let Ok(client) = dev.Activate::<IAudioClient>(CLSCTX_ALL, None) else { return None };
+        let Ok(client) = dev.Activate::<IAudioClient>(CLSCTX_ALL, None) else { return Ok(None) };
         let hr = client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, want, None);
         if hr.is_err() {
             log(&format!("{what}: exclusive {label} not supported ({hr:?})"));
@@ -115,7 +116,7 @@ pub(crate) unsafe fn open_exclusive(dev: &IMMDevice, formats: &[WAVEFORMATEX], w
             if e.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED {
                 let frames = client.GetBufferSize().unwrap_or(0) as i64;
                 period = (10_000_000 * frames / k + RATE as i64 - 1) / RATE as i64;
-                let Ok(c) = dev.Activate::<IAudioClient>(CLSCTX_ALL, None) else { return None };
+                let Ok(c) = dev.Activate::<IAudioClient>(CLSCTX_ALL, None) else { return Ok(None) };
                 client = c;
                 r = client.Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, 0, k * period, period, want, None);
             }
@@ -125,12 +126,25 @@ pub(crate) unsafe fn open_exclusive(dev: &IMMDevice, formats: &[WAVEFORMATEX], w
                 let frames = ((period as u64 * RATE as u64) / 10_000_000).max(1) as u32;
                 let buf = client.GetBufferSize().unwrap_or(0);
                 log(&format!("{what}: exclusive, period {frames} frames ({} µs), buffer {buf} frames ({fd:?})", period / 10));
-                return Some((client, fd, frames));
+                return Ok(Some((client, fd, frames)));
             }
-            Err(e) => log(&format!("{what}: exclusive {label} refused: {e}")),
+            Err(e) => {
+                log(&format!("{what}: exclusive {label} refused: {e}"));
+                if not_working(&e) {
+                    return Err(e);
+                }
+            }
         }
     }
-    None
+    Ok(None)
+}
+
+/// A USB headset that is not back yet after a sleep: the driver gives up
+/// after a long timeout (ERROR_OPERATION_ABORTED, 22 s seen on a real PC),
+/// then reports ERROR_GEN_FAILURE or a device gone
+/// (AUDCLNT_E_DEVICE_INVALIDATED).
+fn not_working(e: &windows::core::Error) -> bool {
+    matches!(e.code().0 as u32, 0x8007_03E3 | 0x8007_001F | 0x8889_0004)
 }
 
 pub(crate) fn pcm(channels: u16, bits: u16) -> WAVEFORMATEX {
@@ -147,7 +161,7 @@ unsafe fn open_out(id: &str, channels: u16) -> windows::core::Result<Out> {
     use windows::core::Interface;
     let dev = devices::device_by_id(id)?;
     let formats = [pcm(channels, 16), pcm(channels, 24), pcm(if channels == 1 { 2 } else { 1 }, 16)];
-    if let Some((client, fmt, period_frames)) = open_exclusive(&dev, &formats, "Local output") {
+    if let Some((client, fmt, period_frames)) = open_exclusive(&dev, &formats, "Local output")? {
         let render: IAudioRenderClient = client.GetService()?;
         let buffer_frames = client.GetBufferSize()?;
         // Start with silence in the buffer.
@@ -206,7 +220,7 @@ struct MicIn {
 unsafe fn open_mic(id: &str) -> windows::core::Result<MicIn> {
     use windows::core::Interface;
     let dev = devices::device_by_id(id)?;
-    if let Some((client, fmt, _)) = open_exclusive(&dev, &[pcm(1, 16), pcm(2, 16), pcm(1, 24), pcm(2, 24)], "Local mic") {
+    if let Some((client, fmt, _)) = open_exclusive(&dev, &[pcm(1, 16), pcm(2, 16), pcm(1, 24), pcm(2, 24)], "Local mic")? {
         let capture: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
         return Ok(MicIn { client, capture, fmt });
@@ -276,6 +290,22 @@ fn current(sh: &Shared) -> Option<LocalHeadset> {
     devices::find_local(&filter)
 }
 
+/// How long the headset must have been there, unchanged, before it is
+/// opened. Its outputs and microphone show up one after the other; right
+/// after a sleep, opening it too early can block its driver for a minute.
+fn settle_us(hs: &LocalHeadset, just_woke: bool) -> u64 {
+    match (hs.chat.is_some() && hs.mic.is_some(), just_woke) {
+        (true, false) => 500_000,
+        (true, true) => 2_000_000,
+        (false, false) => 2_000_000,
+        (false, true) => 5_000_000,
+    }
+}
+
+fn ids(hs: &LocalHeadset) -> [Option<String>; 3] {
+    [Some(&hs.game), hs.chat.as_ref(), hs.mic.as_ref()].map(|e| e.map(|e| e.id.clone()))
+}
+
 /// Sets the Windows defaults back to the cables when one of them points
 /// at the local headset.
 fn keep_defaults(hs: &LocalHeadset) -> bool {
@@ -293,8 +323,14 @@ pub fn local_thread(sh: Arc<Shared>, mut audio: spsc::Consumer, mut mic: spsc::P
     let _mm = Mmcss::pro_audio();
     let mut scratch = vec![0i16; 48_000 * 3];
 
+    // The headset seen last, and since when.
+    let mut seen: Option<([Option<String>; 3], u64)> = None;
+    // Openings in a row without the microphone.
+    let mut mic_failures = 0u32;
+
     while !sh.stop.load(Ordering::Relaxed) {
         let Some(hs) = current(&sh) else {
+            seen = None;
             if sh.local_active.load(Ordering::Relaxed) {
                 log("Local mode off");
             }
@@ -303,6 +339,21 @@ pub fn local_thread(sh: Arc<Shared>, mut audio: spsc::Consumer, mut mic: spsc::P
             sleep_unless_stopped(&sh, 1000);
             continue;
         };
+        let (now, woke) = (now_us(), sh.woke_at.load(Ordering::Relaxed));
+        let key = ids(&hs);
+        let since = match &seen {
+            Some((k, t)) if *k == key => *t,
+            _ => {
+                seen = Some((key, now));
+                now
+            }
+        };
+        let just_woke = woke != 0 && now.saturating_sub(woke) < 60_000_000;
+        if now.saturating_sub(since.max(woke)) < settle_us(&hs, just_woke) {
+            audio.drain(|_| {});
+            sleep_unless_stopped(&sh, 100);
+            continue;
+        }
         // Windows moves its defaults to a headset that appears: put them
         // back on the cables (which play on the headset) before opening it,
         // so that apps leave it and the exclusive streams can open.
@@ -320,7 +371,11 @@ pub fn local_thread(sh: Arc<Shared>, mut audio: spsc::Consumer, mut mic: spsc::P
             Err(e) => {
                 log(&format!("Cannot open the local headset: {e}"));
                 // 0x8889000A = AUDCLNT_E_DEVICE_IN_USE.
-                let why = if e.code().0 as u32 == 0x8889_000A {
+                // Start the wait for a steady headset again.
+                seen = None;
+                let why = if not_working(&e) {
+                    "il ne répond pas encore (sortie de veille ?), nouvel essai dans 3 s. Si ça dure, débranche et rebranche le dongle USB".to_string()
+                } else if e.code().0 as u32 == 0x8889_000A {
                     "occupé par un autre programme, ou par un ancien AudioRelay bloqué. Débranche et rebranche le dongle USB, sinon redémarre le PC".to_string()
                 } else if e.message().is_empty() {
                     format!("erreur {:#010X}", e.code().0 as u32)
@@ -339,6 +394,8 @@ pub fn local_thread(sh: Arc<Shared>, mut audio: spsc::Consumer, mut mic: spsc::P
                 None
             }
         });
+        mic_failures = if hs.mic.is_some() && mic_in.is_none() { mic_failures + 1 } else { 0 };
+        let retry_mic = (1..=3).contains(&mic_failures);
         log(&format!(
             "Local mode on: Game='{}' Chat={:?} Mic={:?}",
             hs.game.name,
@@ -390,7 +447,14 @@ pub fn local_thread(sh: Arc<Shared>, mut audio: spsc::Consumer, mut mic: spsc::P
                             continue;
                         }
                         // Still plugged in and still wanted?
-                        if current(&sh).is_none_or(|h| h.game.id != hs.game.id) {
+                        // And did Chat or the microphone show up late?
+                        let late = |h: &LocalHeadset| (hs.chat.is_none() && h.chat.is_some()) || (hs.mic.is_none() && h.mic.is_some());
+                        if current(&sh).is_none_or(|h| h.game.id != hs.game.id || late(&h)) {
+                            gone.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                        if retry_mic && n >= 50 {
+                            log("Headset opened without its microphone; trying again");
                             gone.store(true, Ordering::Relaxed);
                             return;
                         }
@@ -585,6 +649,7 @@ pub fn local_thread(sh: Arc<Shared>, mut audio: spsc::Consumer, mut mic: spsc::P
             let _ = c.join();
         }
         set_off(&sh, None);
+        seen = None;
         match err {
             Some(e) => {
                 log(&format!("Local mode stopped: {e}"));
@@ -599,5 +664,32 @@ pub fn local_thread(sh: Arc<Shared>, mut audio: spsc::Consumer, mut mic: spsc::P
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::devices::Endpoint;
+
+    fn ep(id: &str) -> Endpoint {
+        Endpoint { id: id.into(), name: String::new(), desc: String::new(), render: true }
+    }
+
+    #[test]
+    fn waits_longer_for_a_partial_headset_and_after_a_sleep() {
+        let full = LocalHeadset { game: ep("g"), chat: Some(ep("c")), mic: Some(ep("m")) };
+        let part = LocalHeadset { game: ep("c"), chat: None, mic: None };
+        assert!(settle_us(&full, false) < settle_us(&full, true));
+        assert!(settle_us(&full, true) < settle_us(&part, true));
+        assert_ne!(ids(&full), ids(&part));
+    }
+
+    #[test]
+    fn tells_a_dead_device_from_a_refused_format() {
+        let e = |c: u32| windows::core::Error::from_hresult(windows::core::HRESULT(c as i32));
+        assert!(not_working(&e(0x8007_03E3)));
+        assert!(!not_working(&e(0x8889_0008)));
+        assert!(!not_working(&e(0x8889_000A)));
     }
 }
